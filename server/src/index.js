@@ -19,12 +19,14 @@ const service = new Service({
   rewards,
   meta: new Meta(config),
   playfab: new PlayFab(config),
+  log: (line) => console.log(JSON.stringify(line)),
 });
 const server = createApp(service, config);
 
 server.listen(config.port, () => {
   console.log(`Deloadify is listening on port ${config.port}`);
   if (config.allowSideload) console.warn('ALLOW_SIDELOAD is on: turn it off before release');
+  if (config.watchOnly) console.warn('SCAN_MODE is watch: set it to block before release');
   if (config.devKey) console.warn('DEV_KEY is set: remove it before release');
 });
 

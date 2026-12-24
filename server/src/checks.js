@@ -17,22 +17,31 @@ function isOlder(version, minimum) {
   return false;
 }
 
-export function checkReport(text) {
+const findings = ['root', 'hooks', 'libs', 'exec', 'patched'];
+
+export function readReport(text, drill) {
   let report;
   try {
     report = JSON.parse(text);
   } catch {
-    throw reject('report is not JSON');
+    return ['report is not JSON'];
   }
-  const lists = [report?.root, report?.hooks, report?.libs];
-  if (report?.v !== 1 || !lists.every(Array.isArray)) throw reject('report is incomplete');
-  if (report.scanned !== true) throw reject('device scan did not finish');
-  if (report.traced !== false) throw reject('debugger attached');
-  for (const name of ['root', 'hooks', 'libs']) {
+  if (report?.v !== 2 || ![...findings, 'drill'].every((name) => Array.isArray(report[name]))) {
+    return ['report is incomplete'];
+  }
+  const problems = [];
+  if (report.scanned !== true) problems.push('device scan did not finish');
+  if (report.traced !== false) problems.push('debugger attached');
+  if (report.code !== drill) problems.push('scan is for another request');
+  for (const name of ['map', 'thread']) {
+    if (!report.drill.includes(name)) problems.push(`scan missed the ${name} decoy`);
+  }
+  for (const name of findings) {
     if (report[name].length) {
-      throw reject(`${name}: ${report[name].slice(0, 5).map(String).join(', ')}`);
+      problems.push(`${name}: ${report[name].slice(0, 5).map(String).join(', ')}`);
     }
   }
+  return problems;
 }
 
 export function checkClaims(claims, nonce, config, now = Date.now()) {

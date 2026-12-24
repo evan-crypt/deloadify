@@ -1,5 +1,6 @@
-import { randomBytes, randomUUID } from 'node:crypto';
-import { bind, checkClaims, checkReport } from './checks.js';
+import { randomBytes, randomInt, randomUUID } from 'node:crypto';
+import { bind, checkClaims, readReport } from './checks.js';
+import { Devices } from './devices.js';
 import { Refused, badRequest, expired, reject } from './errors.js';
 import { sign, verify } from './jwt.js';
 import { ExpiringMap, Locks } from './store.js';
@@ -9,7 +10,12 @@ const nonceLife = 2 * minute;
 const sessionLife = 15 * minute;
 const devLife = 12 * 60 * minute;
 const ticketLife = minute;
-const beatEvery = 600;
+const beatRange = [360, 721];
+const strikeLife = 60 * minute;
+const maxStrikes = 5;
+const maxAccounts = 5;
+const reportLife = 10 * minute;
+const suspendLife = 30 * minute;
 const maxNonces = 100_000;
 
 function need(value, name, max) {
@@ -20,38 +26,73 @@ function need(value, name, max) {
 }
 
 export class Service {
-  constructor({ config, meta, playfab, rewards, clock = Date.now }) {
-    Object.assign(this, { config, meta, playfab, rewards, clock });
+  constructor({ config, meta, playfab, rewards, clock = Date.now, log = () => {} }) {
+    Object.assign(this, { config, meta, playfab, rewards, clock, log });
     this.started = clock();
     this.nonces = new ExpiringMap(clock);
     this.sessions = new ExpiringMap(clock);
     this.players = new ExpiringMap(clock);
     this.used = new ExpiringMap(clock);
+    this.strikes = new ExpiringMap(clock);
+    this.accounts = new ExpiringMap(clock);
+    this.reports = new ExpiringMap(clock);
+    this.suspended = new ExpiringMap(clock);
     this.locks = new Locks();
+    this.devices = new Devices(playfab, this.locks, clock);
   }
 
   sweep() {
-    for (const map of [this.nonces, this.sessions, this.players, this.used]) map.sweep();
+    for (const value of Object.values(this)) {
+      if (value instanceof ExpiringMap) value.sweep();
+    }
   }
 
   challenge() {
     if (this.nonces.size >= maxNonces) throw new Refused(429, 'busy');
     const nonce = randomBytes(32).toString('base64url');
-    this.nonces.set(nonce, true, nonceLife);
-    return { nonce };
+    const drill = randomBytes(6).toString('hex');
+    this.nonces.set(nonce, drill, nonceLife);
+    return { nonce, drill };
   }
 
   async #inspect(body, userId) {
     const nonce = need(body.nonce, 'nonce', 64);
     const report = need(body.report, 'report', 8192);
     const attestation = need(body.attestation, 'attestation', 32768);
-    if (!this.nonces.take(nonce)) throw expired('nonce is unknown or already used');
+    const drill = this.nonces.take(nonce);
+    if (!drill) throw expired('nonce is unknown or already used');
 
     const { claims, error } = await this.meta.readToken(attestation);
     if (error) throw reject(`attestation: ${error}`);
     const deviceId = checkClaims(claims, bind(nonce, userId, report), this.config, this.clock());
-    checkReport(report);
+    if (await this.devices.isBanned(deviceId)) throw new Refused(403, 'banned', 'headset ban');
+    this.#judge(readReport(report, drill), deviceId, userId);
+    this.#countAccount(deviceId, userId);
     return deviceId;
+  }
+
+  #judge(problems, deviceId, userId) {
+    if (this.config.watchOnly) {
+      if (problems.length) {
+        this.log({ event: 'suspicious', userId, reason: problems.join('; ') });
+      }
+      return;
+    }
+    const strikes = this.strikes.get(deviceId) ?? 0;
+    if (problems.length) {
+      this.strikes.set(deviceId, strikes + 1, strikeLife);
+      throw reject(problems.join('; '));
+    }
+    if (strikes >= maxStrikes) throw reject('locked after repeated failed scans');
+  }
+
+  #countAccount(deviceId, userId) {
+    const users = this.accounts.get(deviceId) ?? new Set();
+    if (!users.has(userId) && users.size >= maxAccounts) {
+      throw reject('too many accounts on one headset');
+    }
+    users.add(userId);
+    this.accounts.set(deviceId, users, 24 * 60 * minute);
   }
 
   #open(session, life) {
@@ -67,7 +108,7 @@ export class Service {
         this.config.jwtSecret,
         this.clock(),
       ),
-      beatEvery: session.dev ? 0 : beatEvery,
+      beatEvery: session.dev ? 0 : randomInt(...beatRange),
     };
   }
 
@@ -85,6 +126,7 @@ export class Service {
     if (!(await this.meta.checkUser(userId, proof))) throw reject('Meta user proof is invalid');
 
     const account = await this.playfab.login(`meta-${userId}`);
+    if (this.suspended.get(account.id)) throw new Refused(403, 'suspended');
     await this.playfab.write(account.id, { dl_device: deviceId });
     const session = { id: randomUUID(), playerId: account.id, userId, deviceId };
     return { ...this.#open(session, sessionLife), playfab: account };
@@ -142,6 +184,29 @@ export class Service {
     return { dead: ids.filter((id) => !this.players.get(id)) };
   }
 
+  report(session, body) {
+    const playerId = need(body.playerId, 'playerId', 32);
+    const kind = need(body.kind, 'kind', 16);
+    if (!/^[a-z]+$/.test(kind)) throw badRequest('kind must be lowercase letters');
+    if (playerId === session.playerId || !this.players.get(playerId)) return { ok: true };
+
+    const reporters = this.reports.get(playerId) ?? new Set();
+    const reporter = session.deviceId ?? session.playerId;
+    if (reporters.has(reporter)) return { ok: true };
+    reporters.add(reporter);
+    this.reports.set(playerId, reporters, reportLife);
+    this.log({ event: 'player_report', playerId, kind, from: session.playerId, count: reporters.size });
+
+    const limit = this.config.reportsToKick;
+    if (limit && reporters.size >= limit) {
+      this.log({ event: 'player_suspended', playerId });
+      this.suspended.set(playerId, true, suspendLife);
+      this.reports.delete(playerId);
+      this.#close(playerId);
+    }
+    return { ok: true };
+  }
+
   claim(session, id) {
     if (typeof id !== 'string' || !Object.hasOwn(this.rewards, id)) {
       throw badRequest('unknown reward');
@@ -177,16 +242,25 @@ export class Service {
     if (!body.device) return { banned: true };
 
     const deviceId = await this.playfab.read(playerId, 'dl_device');
-    if (!deviceId) return { banned: true, device: 'no device on record' };
+    if (!deviceId) return { banned: true, device: 'no headset on record' };
+    await this.devices.ban(deviceId, hours);
     try {
-      return { banned: true, device: 'banned', banId: await this.meta.banDevice(deviceId, hours) };
+      const banId = await this.meta.banDevice(deviceId, hours);
+      return { banned: true, device: 'banned', meta: 'banned', banId };
     } catch (error) {
-      return { banned: true, device: `failed: ${error.message}` };
+      return { banned: true, device: 'banned', meta: `not banned: ${error.message}` };
     }
   }
 
   async unban(body) {
-    await this.playfab.unban(need(body.playerId, 'playerId', 32));
+    const playerId = need(body.playerId, 'playerId', 32);
+    await this.playfab.unban(playerId);
+    this.suspended.delete(playerId);
+    const deviceId = await this.playfab.read(playerId, 'dl_device');
+    if (deviceId) {
+      await this.devices.unban(deviceId);
+      this.strikes.delete(deviceId);
+    }
     if (body.banId) await this.meta.unbanDevice(need(body.banId, 'banId', 64));
     return { unbanned: true };
   }

@@ -13,6 +13,7 @@ namespace Deloadify
 
         public static void Apply()
         {
+            FixPlugin();
             var android = NamedBuildTarget.Android;
             PlayerSettings.SetScriptingBackend(android, ScriptingImplementation.IL2CPP);
             PlayerSettings.SetManagedStrippingLevel(android, ManagedStrippingLevel.Low);
@@ -20,6 +21,22 @@ namespace Deloadify
             PlayerSettings.Android.forceInternetPermission = true;
             EditorUserBuildSettings.development = false;
             EditorUserBuildSettings.allowDebugging = false;
+        }
+
+        static bool FixPlugin()
+        {
+            var importer = PluginImporter.GetAllImporters()
+                .FirstOrDefault(item => item.assetPath.EndsWith("/Plugins/Android/deloadify.c"));
+            if (importer == null) return false;
+            if (importer.GetCompatibleWithPlatform(BuildTarget.Android)
+                && !importer.GetCompatibleWithAnyPlatform()
+                && importer.GetPlatformData(BuildTarget.Android, "CPU") == "ARM64") return true;
+            importer.SetCompatibleWithAnyPlatform(false);
+            importer.SetCompatibleWithEditor(false);
+            importer.SetCompatibleWithPlatform(BuildTarget.Android, true);
+            importer.SetPlatformData(BuildTarget.Android, "CPU", "ARM64");
+            importer.SaveAndReimport();
+            return true;
         }
 
         public static IEnumerable<string> Find()
@@ -40,6 +57,7 @@ namespace Deloadify
         public void OnPreprocessBuild(BuildReport report)
         {
             if (report.summary.platform != BuildTarget.Android) return;
+            if (!FixPlugin()) throw new BuildFailedException("Deloadify: Plugins/Android/deloadify.c is missing.");
             var problems = Find().ToArray();
             if (problems.Length == 0) return;
             var text = "Deloadify:\n- " + string.Join("\n- ", problems);

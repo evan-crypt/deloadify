@@ -31,7 +31,7 @@ async function readBody(request) {
   return body;
 }
 
-export function createApp(service, config, log = (line) => console.log(JSON.stringify(line))) {
+export function createApp(service, config, log = service.log) {
   const limiter = new Limiter(60, 60_000, service.clock);
 
   const player = (request) => {
@@ -55,6 +55,8 @@ export function createApp(service, config, log = (line) => console.log(JSON.stri
       player(request);
       return service.dead((await readBody(request)).ids);
     },
+    'POST /v1/report': async (request) =>
+      service.report(player(request), await readBody(request)),
     'POST /v1/claim': async (request) =>
       service.claim(player(request), (await readBody(request)).id),
     'POST /v1/admin/ban': async (request) => {

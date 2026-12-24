@@ -19,7 +19,17 @@ export const env = {
   ADMIN_KEY: 'a'.repeat(64),
   DEV_KEY: 'd'.repeat(64),
 };
-export const clean = { v: 1, scanned: true, traced: false, root: [], hooks: [], libs: [] };
+export const clean = {
+  v: 2,
+  scanned: true,
+  traced: false,
+  root: [],
+  hooks: [],
+  libs: [],
+  exec: [],
+  patched: [],
+  drill: ['map', 'thread'],
+};
 
 const servers = [];
 
@@ -55,6 +65,7 @@ function fakeMeta(state) {
         if (token === 'forged') return reply({ data: [{ message: 'invalid signature' }] });
         return reply({ data: [{ message: 'success', claims: token }] });
       }
+      if (state.noDeviceBans) return reply({ error: { message: 'no access' } }, 400);
       state.deviceBans.push(Object.fromEntries(url.searchParams));
       return reply({ message: 'Success', ban_id: 'ban-1' });
     });
@@ -97,6 +108,11 @@ function fakePlayFab(state) {
         case '/Server/RevokeAllBansForUser':
           state.banned.delete(body.PlayFabId);
           return reply({ BanData: [] });
+        case '/Server/GetTitleInternalData':
+          return reply({ Data: { ...state.title } });
+        case '/Server/SetTitleInternalData':
+          state.title[body.Key] = body.Value;
+          return reply({});
         case '/Admin/GetPolicy':
           return reply({ PolicyVersion: state.policy.length, Statements: state.policy });
         case '/Admin/UpdatePolicy':
@@ -116,6 +132,7 @@ export async function start(extra = {}) {
     banned: new Set(),
     deviceBans: [],
     data: {},
+    title: {},
     balance: 0,
     policy: [],
     logs: [],
@@ -129,8 +146,9 @@ export async function start(extra = {}) {
     playfab: new PlayFab(config, state.playfabUrl),
     rewards: { daily: { currency: 'CO', amount: 100, hours: 24 } },
     clock: () => state.now,
+    log: (line) => state.logs.push(line),
   });
-  const url = await listen(createApp(service, config, (line) => state.logs.push(line)));
+  const url = await listen(createApp(service, config));
 
   async function post(path, body = {}, headers = {}) {
     const response = await fetch(url + path, {
@@ -141,9 +159,9 @@ export async function start(extra = {}) {
     return { status: response.status, body: await response.json() };
   }
 
-  async function proof({ report = clean, userId = '42', edit = () => {} } = {}) {
-    const { nonce } = (await post('/v1/challenge')).body;
-    const text = typeof report === 'string' ? report : JSON.stringify(report);
+  async function proof({ report = clean, userId = '42', device = 'device-1', edit = () => {} } = {}) {
+    const { nonce, drill } = (await post('/v1/challenge')).body;
+    const text = typeof report === 'string' ? report : JSON.stringify({ code: drill, ...report });
     const seconds = Math.floor(state.now / 1000);
     const claims = {
       request_details: { nonce: bind(nonce, userId, text), timestamp: seconds, exp: seconds + 86400 },
@@ -153,7 +171,7 @@ export async function start(extra = {}) {
         package_id: env.PACKAGE_ID,
         version: '1.2.0',
       },
-      device_state: { device_integrity_state: 'Advanced', unique_id: 'device-1' },
+      device_state: { device_integrity_state: 'Advanced', unique_id: device },
     };
     edit(claims);
     const attestation = Buffer.from(JSON.stringify(claims)).toString('base64url');

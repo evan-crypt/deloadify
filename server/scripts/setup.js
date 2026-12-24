@@ -31,6 +31,7 @@ for (const name of ['JWT_SECRET', 'PHOTON_KEY', 'ADMIN_KEY', 'DEV_KEY']) {
   values[name] = randomBytes(32).toString('hex');
 }
 values.ALLOW_SIDELOAD = 'true';
+values.SCAN_MODE = 'watch';
 
 try {
   readConfig(values);

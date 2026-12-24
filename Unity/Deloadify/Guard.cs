@@ -21,6 +21,14 @@ namespace Deloadify
         class Challenge
         {
             public string nonce;
+            public string drill;
+        }
+
+        [Serializable]
+        class Accusation
+        {
+            public string playerId;
+            public string kind;
         }
 
         [Serializable]
@@ -91,7 +99,9 @@ namespace Deloadify
         static string token;
         static string userId;
         static DateTime nextBeat;
+        static DateTime nextScan;
         static bool beating;
+        static bool flagged;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         static void Clear()
@@ -103,7 +113,9 @@ namespace Deloadify
             token = null;
             userId = null;
             beating = false;
+            flagged = false;
             nextBeat = DateTime.MaxValue;
+            nextScan = DateTime.MaxValue;
         }
 
         public static Task Login()
@@ -125,6 +137,18 @@ namespace Deloadify
         public static async Task<string[]> GetDead(string[] ids)
         {
             return (await Call<DeadPlayers>("/v1/players", new Players { ids = ids })).dead;
+        }
+
+        public static async void Report(string playerId, string kind)
+        {
+            try
+            {
+                await Call<Accusation>("/v1/report", new Accusation { playerId = playerId, kind = kind });
+            }
+            catch (Exception error)
+            {
+                Debug.LogWarning("Deloadify: report failed: " + error.Message);
+            }
         }
 
         static async Task StartLogin()
@@ -174,15 +198,32 @@ namespace Deloadify
         static void Use(Session session)
         {
             token = session.token;
-            nextBeat = session.beatEvery > 0
-                ? DateTime.UtcNow.AddSeconds(session.beatEvery)
-                : DateTime.MaxValue;
+            nextBeat = DateTime.MaxValue;
+            nextScan = DateTime.MaxValue;
+            if (session.beatEvery <= 0) return;
+            nextBeat = DateTime.UtcNow.AddSeconds(session.beatEvery);
+            PlanScan();
+        }
+
+        static void PlanScan()
+        {
+            nextScan = DateTime.UtcNow.AddSeconds(UnityEngine.Random.Range(30f, 90f));
+        }
+
+        static async Task LightScan()
+        {
+            nextScan = DateTime.MaxValue;
+            var report = await Task.Run(() => Scanner.Scan("", false));
+            if (!LoggedIn || nextBeat == DateTime.MaxValue) return;
+            if (report.IsClean || flagged) PlanScan();
+            else nextBeat = DateTime.UtcNow;
+            flagged = !report.IsClean;
         }
 
         static async Task<Proof> Prove()
         {
             var challenge = await Api.Post<Challenge>("/v1/challenge", null);
-            var scan = await Task.Run(Scanner.Scan);
+            var scan = await Task.Run(() => Scanner.Scan(challenge.drill, true));
             var report = JsonUtility.ToJson(scan);
             var attestation = await Quest.Attest(Bind(challenge.nonce, report));
             return new Proof
@@ -252,16 +293,18 @@ namespace Deloadify
             if (!error.Blocked) return;
             token = null;
             nextBeat = DateTime.MaxValue;
+            nextScan = DateTime.MaxValue;
             PlayFabSettings.staticPlayer.ForgetAllCredentials();
             Kicked?.Invoke(error.Code);
         }
 
         async void Update()
         {
-            if (beating || DateTime.UtcNow < nextBeat) return;
+            if (beating) return;
             try
             {
-                await Beat();
+                if (DateTime.UtcNow >= nextBeat) await Beat();
+                else if (DateTime.UtcNow >= nextScan) await LightScan();
             }
             catch (Exception error)
             {

@@ -13,13 +13,15 @@ Anti-cheat for Unity games on Meta Quest. It checks the headset while your loadi
 
 ## How it works
 
-1. The loading screen asks your server for a random code that works once.
-2. The game scans for root, `su`, Magisk, Frida, injected libraries and debuggers, and writes a report.
-3. Meta's attestation service signs a statement about the headset and the installed game. The random code, the player's ID and the report are hashed into that statement, so none of them can be swapped afterwards.
-4. Your server sends the signed statement to Meta to be verified, then checks the report.
+1. The loading screen asks your server for a random code that works once, plus the name of a decoy.
+2. The game plants the decoy in its own memory and threads, then scans for root, `su`, Magisk, Frida, injected code, changed game code and debuggers. A scan that doesn't find the decoy counts as failed, so returning a fixed "all clear" doesn't work.
+3. Meta's attestation service signs a statement about the headset and the installed game. The random code, the player's ID and the scan report are hashed into that statement, so none of them can be swapped afterwards.
+4. Your server sends the signed statement to Meta to be verified, then judges the report.
 5. If everything passes, the server logs the player into PlayFab and returns a 15-minute JWT.
 6. To join Photon, the game trades the JWT for a ticket that lasts 60 seconds and works once. Photon asks your server whether the ticket is real.
-7. Every 10 minutes the whole check runs again. If it fails, the session ends.
+7. The whole check runs again at a random time every 6 to 12 minutes. A quick scan runs every 30 to 90 seconds in between and triggers a full check if it finds something new.
+
+The scanner is written in C and asks the Linux kernel directly, because the usual system functions are the first thing Frida scripts replace. It also compares the game's running code with the installed file byte by byte.
 
 A modded game can skip the loading screen, but it still has no PlayFab login and no Photon ticket.
 
@@ -30,21 +32,29 @@ A modded game can skip the loading screen, but it still has no PlayFab login and
 | Sideloaded copy | Meta, verified by your server |
 | Meta account is real | Meta, verified by your server |
 | Reused or edited check results | Your server |
+| Fifth failed scan within an hour | Your server locks that headset for an hour |
+| Sixth account on one headset in a day | Your server refuses it |
+| New account on a banned headset | Your server refuses it |
 | `su`, Magisk, KernelSU and APatch files or mounts | Scanned in the game, judged by your server |
 | Frida, Xposed, Zygisk and common Quest mod loaders | Scanned in the game, judged by your server |
-| Libraries loaded from writable folders | Scanned in the game, judged by your server |
+| Game code changed in memory | Scanned in the game, judged by your server |
+| Injected code or libraries loaded from writable folders | Scanned in the game, judged by your server |
 | Attached debugger | Scanned in the game, judged by your server |
+| Speed and teleport hacks | Watched by other players' games, counted by your server |
 
 ## What it can and can't stop
 
-The checks decided by Meta are the strong ones, because the answer doesn't come from your game. The in-game scan catches ordinary tools, but someone skilled enough to control the game's memory can make it report nothing.
+The checks decided by Meta are the strong ones, because the answer doesn't come from your game. The in-game scan is built to make a bypass slow and annoying, but it runs on a headset the player owns. Someone skilled with enough time can still study it and forge a clean report.
 
 No anti-cheat makes a game impossible to mod. These gaps remain:
 
 - A new exploit that Meta can't detect yet can pass attestation.
-- Deloadify can't tell if a player moves too fast or hits from too far away. Check important actions in your own game logic.
+- `MotionGuard` catches obvious speed and teleport hacks. It doesn't know your rules for hits, tags or scores, so check those in your own game logic.
+- Changes to game data, such as an edited health value, are not detected. Only changed code is.
 - Photon keeps a player connected until they leave. `RoomGuard` hides players whose checks stopped, but it can't force a modified game to disconnect.
 - IL2CPP metadata is not encrypted. That needs a modified Unity runtime for each Unity version, and it only slows down people reading your code.
+
+Update the game often and raise `MIN_VERSION` each time. A bypass is usually made for one build, so every forced update makes people start again.
 
 Never trust the game with money, items or bans. Keep those on the server.
 
@@ -217,15 +227,23 @@ PhotonNetwork.CreateRoom(roomName, options);
 
 Then add the **RoomGuard** component to an object in every multiplayer scene. It sends rejected players back to the loading screen and hides others whose checks stopped.
 
+Finally, open your networked player prefab and add the **MotionGuard** component to the object with its `PhotonView`:
+
+1. Set **Tracked** to the player's head or body.
+2. Set **Max Speed** a little above the fastest legal movement in your game, in metres per second. Include falling, vehicles and launch pads.
+3. Leave the other values alone. A player is reported after 5 seconds over the limit within 30 seconds, so one respawn or teleport is ignored.
+
+Reports show up in the Railway logs as `player_report`. Nobody is removed automatically yet. You turn that on in [Before you release](#before-you-release).
+
 ### 11. Test on a headset
 
 1. Build a normal APK, with **Development Build** off.
-2. Install it on your Quest. `ALLOW_SIDELOAD` is `true` for now, so a copy you install yourself is accepted if it has the right signature.
+2. Install it on your Quest. `ALLOW_SIDELOAD` is `true` for now, so a copy you install yourself is accepted if it has the right signature. `SCAN_MODE` is `watch`, so scan problems are logged but don't stop you.
 3. Start the game while watching the Railway deploy logs.
 
 If the game opens, attestation, PlayFab and the scan all work. If not, the log has a line with the exact reason. Look it up in [Fixing problems](#fixing-problems).
 
-Test on every headset model you support before you go further.
+Play for at least 15 minutes on every headset model you support, then search the logs for `suspicious`. On a normal headset there should be none. If there are some, see [False alarms](#false-alarms) before you turn blocking on.
 
 ## Using it in your game
 
@@ -234,6 +252,7 @@ Test on every headset model you support before you go further.
 | `await Guard.Login()` | Runs the full check. The loading screen does this for you. |
 | `Guard.PlayerId` | The player's PlayFab ID, also used as their Photon user ID |
 | `await PhotonLogin.Connect()` | Gets a new ticket and connects PUN |
+| `Guard.Report(playerId, "fly")` | Reports a player your own code caught cheating |
 | `await Guard.Claim("daily")` | Asks the server for a reward |
 | `Guard.Kicked += reason => { }` | Runs when a check fails during play. `RoomGuard` already handles this. |
 
@@ -308,7 +327,9 @@ Undo a ban:
 npm run ban -- PLAYER_ID --undo --ban-id BAN_ID
 ```
 
-Headset bans need Meta's approval first. Request **Device Ban** in Data Use Checkup. The command prints a `banId`. Save it, because you need it to undo a headset ban. Leave out `--ban-id` for account-only bans.
+`--device` puts the headset on your server's own ban list, which works right away. The list lasts up to 30 days, because Meta gives each headset a new ID every 30 days.
+
+For longer headset bans, request **Device Ban** in Meta's Data Use Checkup. Once it is approved, the same command also bans the headset with Meta and prints a `banId`. Save it, because you need it to undo that ban. Otherwise leave out `--ban-id`.
 
 Failed checks never ban anyone automatically. The player is only refused, so a false alarm can't cost someone their account.
 
@@ -316,11 +337,13 @@ Failed checks never ban anyone automatically. The player is only refused, so a f
 
 1. Open **Distribution > Release Channels** in the Meta dashboard. Upload the build to a test channel, such as ALPHA, with Meta Quest Developer Hub, and invite yourself.
 2. In Railway, set `ALLOW_SIDELOAD` to `false`.
-3. Delete `DEV_KEY` from Railway. Editor login stops working, which is the point.
-4. Uninstall your sideloaded copy, install the game from the channel and check that it opens.
-5. Install the APK by hand and check that it is now refused.
-6. Check in Photon that anonymous clients are off and unavailable authentication rejects players.
-7. Make sure no secret is in your Unity project. The game needs only the server URL and the public app IDs.
+3. Set `SCAN_MODE` to `block`, once your own headsets show no `suspicious` lines.
+4. Set `REPORTS_TO_KICK` to `3` if you want players suspended for 30 minutes after three different headsets report them. Watch the `player_report` lines first to be sure your speed limit is fair. A group of friends could abuse this, so use a higher number in big rooms.
+5. Delete `DEV_KEY` from Railway. Editor login stops working, which is the point.
+6. Uninstall your sideloaded copy, install the game from the channel and check that it opens.
+7. Install the APK by hand and check that it is now refused.
+8. Check in Photon that anonymous clients are off and unavailable authentication rejects players.
+9. Make sure no secret is in your Unity project. The game needs only the server URL and the public app IDs.
 
 To keep developing after release, run a second Railway service with its own PlayFab title and Photon app, and leave `DEV_KEY` on only there.
 
@@ -338,8 +361,11 @@ Players see a short message. The real reason is in the Railway logs, on a line w
 | `package is ...` | `PACKAGE_ID` doesn't match your Unity package name. |
 | `app integrity is NotRecognized` | The copy is sideloaded and `ALLOW_SIDELOAD` is off. Install from a release channel. |
 | `device integrity is Basic` or `NotTrusted` | Meta considers the headset rooted or unlocked. |
-| `root: ...`, `hooks: ...` or `libs: ...` | The scan found the item listed. See below if it is a false alarm. |
-| `device scan did not finish` | The headset blocked part of the scan. Note the model and OS version, and test `Scanner.cs` there. |
+| `root:`, `hooks:`, `libs:`, `exec:` or `patched:` | The scan found the item listed. See [False alarms](#false-alarms) if it is your own headset. |
+| `scan missed the ... decoy` | The scan was tampered with, or the headset blocked it. |
+| `locked after repeated failed scans` | Five failed scans in an hour. Wait an hour, or restart the server while testing. |
+| `too many accounts on one headset` | More than five accounts used it within a day. |
+| `device scan did not finish` | The headset blocked part of the scan. Note the model and OS version, and keep `SCAN_MODE` on `watch`. |
 | `PlayFab ... NotAuthorized` | `PLAYFAB_SECRET` or `PLAYFAB_TITLE_ID` is wrong. |
 | `key does not match PHOTON_KEY` | Fix the `key` value in the Photon dashboard. |
 | Photon says `Login required` | The ticket was already used or is over 60 seconds old. Call `PhotonLogin.Connect()` for every new connection. |
@@ -349,9 +375,16 @@ Players see a short message. The real reason is in the Railway logs, on a line w
 | `reward_unpaid` | PlayFab didn't confirm the payment. Check the player's balance before paying by hand. |
 | Everyone gets `busy` | More than 60 requests a minute came from one address. |
 
-For a false alarm, remove the matching name from the lists at the top of `Scanner.cs` and publish an update.
+### False alarms
 
-Meta allows 100 attestations an hour and 200 a day per headset. Normal play uses about six an hour, but restarting the game constantly while testing can reach the limit.
+Every `suspicious` line names what was found. If it shows up on a normal, unmodified headset:
+
+- `root:`, `hooks:` or `libs:`: remove the matching name from the lists at the top of `Plugins/Android/deloadify.c`, then publish an update.
+- `exec:` or `patched:`: another plugin in your game probably creates or changes code while running. Remove plugins one at a time to find it.
+
+Until it is fixed, leave `SCAN_MODE` on `watch`. Meta's checks still block people in that mode.
+
+Meta allows 100 attestations an hour and 200 a day per headset. Normal play uses about seven an hour, but restarting the game constantly while testing can reach the limit.
 
 ## Reference
 
@@ -368,6 +401,8 @@ Meta allows 100 attestations an hour and 200 a day per headset. Normal play uses
 | `ADMIN_KEY` | Yes | Allows ban commands |
 | `DEV_KEY` | No | Allows Editor login. Remove it on the live server. |
 | `ALLOW_SIDELOAD` | No | `true` accepts builds you install by hand |
+| `SCAN_MODE` | No | `watch` only logs scan problems. `block`, the default, refuses them. |
+| `REPORTS_TO_KICK` | No | Different headsets needed to suspend a player. Empty or `0` never suspends. |
 | `MIN_VERSION` | No | Refuses older game versions, for example `1.4.0` |
 
 ### Project layout
@@ -378,10 +413,17 @@ server/src          Login, attestation, JWT, Photon and PlayFab
 server/scripts      Setup, PlayFab lockdown and bans
 server/test         Server tests
 Unity/Deloadify     Drag this into Assets
+tests               Scanner test for Linux
 ```
 
 Run the server tests from the `server` folder:
 
 ```bash
 npm test
+```
+
+Run the scanner test on Linux from the main folder:
+
+```bash
+cc -o scanner-test tests/scanner.c Unity/Deloadify/Plugins/Android/deloadify.c -lpthread && ./scanner-test
 ```

@@ -49,6 +49,7 @@ namespace Deloadify
             switch (code)
             {
                 case "banned": return "This account or headset is banned.";
+                case "suspended": return "This account is suspended. Try again in 30 minutes.";
                 case "outdated": return "Please update the game to keep playing.";
                 case "rejected": return "This headset or game install could not be verified.";
                 case "forbidden": return "Editor login refused. Check DEV_KEY in Deloadify > Setup.";

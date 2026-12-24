@@ -17,7 +17,7 @@ test('a clean headset logs in and joins Photon once per ticket', async () => {
   const { status, body } = await app.login();
   assert.equal(status, 200);
   assert.equal(body.playfab.id, 'PF-meta-42');
-  assert.equal(body.beatEvery, 600);
+  assert.ok(body.beatEvery >= 360 && body.beatEvery <= 720);
 
   const { ticket } = (await app.post('/v1/ticket', {}, app.bearer(body.token))).body;
   assert.deepEqual(await app.photon(ticket), { ResultCode: 1, UserId: 'PF-meta-42' });
@@ -59,6 +59,10 @@ const badReports = {
   'su found': { ...clean, root: ['/system/xbin/su'] },
   'frida found': { ...clean, hooks: ['frida-agent-64.so'] },
   'injected library': { ...clean, libs: ['/data/local/tmp/mod.so'] },
+  'changed game code': { ...clean, patched: ['/data/app/x/base.apk'] },
+  'injected code memory': { ...clean, exec: ['unnamed memory'] },
+  'scan that misses a decoy': { ...clean, drill: ['thread'] },
+  'scan from an older request': { ...clean, code: 'a1b2c3d4e5f6' },
   'debugger attached': { ...clean, traced: true },
   'scan failed': { ...clean, scanned: false },
   'missing hooks list': { ...clean, hooks: undefined },
@@ -134,6 +138,65 @@ test('a recheck extends the session and a dirty one ends it', async () => {
   const dirty = await app.proof({ report: { ...clean, hooks: ['frida'] } });
   assert.equal((await app.post('/v1/beat', dirty, app.bearer(token))).status, 403);
   assert.equal((await app.post('/v1/ticket', {}, app.bearer(token))).status, 401);
+});
+
+test('repeated failed scans lock the headset for an hour', async () => {
+  const app = await start();
+  const dirty = { ...clean, hooks: ['frida-agent-64.so'] };
+  for (let i = 0; i < 5; i += 1) assert.equal((await app.login({ report: dirty })).status, 403);
+  assert.equal((await app.login()).status, 403);
+  assert.equal((await app.login({ device: 'device-2', userId: '7' })).status, 200);
+  app.state.now += hour + 1;
+  assert.equal((await app.login()).status, 200);
+});
+
+test('watch mode logs scan problems but still enforces attestation', async () => {
+  const app = await start({ SCAN_MODE: 'watch' });
+  assert.equal((await app.login({ report: { ...clean, exec: ['unnamed memory'] } })).status, 200);
+  assert.match(app.state.logs[0].reason, /exec: unnamed memory/);
+  assert.equal((await app.login({ edit: badClaims['rooted device'] })).status, 403);
+});
+
+test('one headset can use five accounts a day', async () => {
+  const app = await start();
+  for (const userId of ['1', '2', '3', '4', '5', '1']) {
+    assert.equal((await app.login({ userId })).status, 200);
+  }
+  assert.equal((await app.login({ userId: '6' })).status, 403);
+});
+
+test('a headset ban follows new accounts and survives a restart', async () => {
+  const app = await start();
+  app.state.noDeviceBans = true;
+  await app.login();
+  const ban = { playerId: 'PF-meta-42', reason: 'cheating', device: true };
+  const reply = (await app.post('/v1/admin/ban', ban, admin)).body;
+  assert.equal(reply.device, 'banned');
+  assert.match(reply.meta, /not banned/);
+  assert.equal((await app.login({ userId: '99' })).body.error, 'banned');
+
+  const next = await start();
+  next.state.title = app.state.title;
+  assert.equal((await next.login({ userId: '99' })).body.error, 'banned');
+  await app.post('/v1/admin/unban', { playerId: 'PF-meta-42' }, admin);
+  assert.equal((await app.login({ userId: '99' })).status, 200);
+});
+
+test('reports from enough different headsets suspend a player', async () => {
+  const app = await start({ REPORTS_TO_KICK: '2' });
+  const join = async (id) => (await app.login({ userId: id, device: `device-${id}` })).body.token;
+  const [cheater, first, second] = [await join('1'), await join('2'), await join('3')];
+  const report = (token) =>
+    app.post('/v1/report', { playerId: 'PF-meta-1', kind: 'speed' }, app.bearer(token));
+  await report(cheater);
+  await report(first);
+  await report(first);
+  assert.equal((await app.post('/v1/ticket', {}, app.bearer(cheater))).status, 200);
+  await report(second);
+  assert.equal((await app.post('/v1/ticket', {}, app.bearer(cheater))).status, 401);
+  assert.equal((await app.login({ userId: '1', device: 'device-1' })).body.error, 'suspended');
+  app.state.now += 31 * 60_000;
+  assert.equal((await app.login({ userId: '1', device: 'device-1' })).status, 200);
 });
 
 test('a second login replaces the first', async () => {

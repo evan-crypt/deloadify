@@ -50,6 +50,15 @@ export class PlayFab {
     return data.Balance;
   }
 
+  async readTitle(key) {
+    const data = await this.call('/Server/GetTitleInternalData', { Keys: [key] });
+    return data.Data?.[key];
+  }
+
+  writeTitle(key, value) {
+    return this.call('/Server/SetTitleInternalData', { Key: key, Value: value });
+  }
+
   ban(id, hours, reason) {
     const ban = { PlayFabId: id, Reason: reason };
     if (hours) ban.DurationInHours = hours;

@@ -60,6 +60,12 @@ export function readConfig(env) {
   if (value('MIN_VERSION') && !/^\d+(\.\d+)*$/.test(value('MIN_VERSION'))) {
     problems.push('MIN_VERSION must look like 1.4.0');
   }
+  if (value('SCAN_MODE') && !['watch', 'block'].includes(value('SCAN_MODE'))) {
+    problems.push('SCAN_MODE must be watch or block');
+  }
+  if (value('REPORTS_TO_KICK') && !/^\d+$/.test(value('REPORTS_TO_KICK'))) {
+    problems.push('REPORTS_TO_KICK must be a whole number');
+  }
   if (problems.length) {
     throw new Error(`Fix these variables:\n  - ${problems.join('\n  - ')}`);
   }
@@ -71,6 +77,8 @@ export function readConfig(env) {
     packageId: value('PACKAGE_ID'),
     certs,
     allowSideload: value('ALLOW_SIDELOAD') === 'true',
+    watchOnly: value('SCAN_MODE') === 'watch',
+    reportsToKick: Number(value('REPORTS_TO_KICK') || 0),
     minVersion: value('MIN_VERSION'),
     titleId: value('PLAYFAB_TITLE_ID'),
     playfabSecret: value('PLAYFAB_SECRET'),
