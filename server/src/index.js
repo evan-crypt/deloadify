@@ -1,0 +1,31 @@
+import { createApp } from './app.js';
+import { readConfig, readRewards } from './config.js';
+import { Meta } from './meta.js';
+import { PlayFab } from './playfab.js';
+import { Service } from './service.js';
+
+let config;
+let rewards;
+try {
+  config = readConfig(process.env);
+  rewards = readRewards();
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
+
+const service = new Service({
+  config,
+  rewards,
+  meta: new Meta(config),
+  playfab: new PlayFab(config),
+});
+const server = createApp(service, config);
+
+server.listen(config.port, () => {
+  console.log(`Deloadify is listening on port ${config.port}`);
+  if (config.allowSideload) console.warn('ALLOW_SIDELOAD is on: turn it off before release');
+  if (config.devKey) console.warn('DEV_KEY is set: remove it before release');
+});
+
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
