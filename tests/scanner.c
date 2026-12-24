@@ -60,7 +60,7 @@ int main(void)
     long size = sysconf(_SC_PAGESIZE);
     unsigned char *code = (unsigned char *)((uintptr_t)&target & ~(uintptr_t)(size - 1));
     volatile int before = target(1);
-    mprotect(code, (size_t)size, PROT_READ | PROT_WRITE);
+    mprotect(code, (size_t)size, PROT_READ | PROT_WRITE | PROT_EXEC);
     ((unsigned char *)(uintptr_t)&target)[8] ^= 1;
     mprotect(code, (size_t)size, PROT_READ | PROT_EXEC);
     dl_scan("", 1, text, sizeof(text));
