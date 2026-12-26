@@ -83,7 +83,8 @@ function drawList(id, items, text, remove) {
 }
 
 async function showSettings() {
-  const { rules, people, files, actions } = await send('settings');
+  const { rules, people, files, actions, warnings } = await send('settings');
+  drawList('warnings', warnings.length ? warnings : ['Nothing found.'], (text) => text);
   drawList('rules', Object.entries(rules), ([rule, mode]) => `${rule} (${mode})`, ([rule]) => [
     'rule',
     { rule, mode: 'off' },

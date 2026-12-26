@@ -61,18 +61,26 @@ namespace Deloadify
             public string token;
             public int beatEvery;
             public Account playfab;
+            public string vault;
         }
 
         [Serializable]
         class DevName
         {
             public string name;
+            public string version;
         }
 
         [Serializable]
         class Ticket
         {
             public string ticket;
+        }
+
+        [Serializable]
+        class Pong
+        {
+            public bool recheck;
         }
 
         [Serializable]
@@ -116,6 +124,8 @@ namespace Deloadify
         static bool flagged;
         static string rules = "";
 
+        internal static string VaultKey { get; private set; }
+
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         static void Clear()
         {
@@ -125,6 +135,7 @@ namespace Deloadify
             login = null;
             token = null;
             userId = null;
+            VaultKey = null;
             beating = false;
             flagged = false;
             rules = "";
@@ -196,6 +207,7 @@ namespace Deloadify
             }
 
             PlayerId = session.playfab.id;
+            VaultKey = session.vault;
             var player = PlayFabSettings.staticPlayer;
             player.PlayFabId = session.playfab.id;
             player.ClientSessionTicket = session.playfab.ticket;
@@ -211,7 +223,7 @@ namespace Deloadify
             var name = "editor-" + SystemInfo.deviceUniqueIdentifier;
             if (name.Length > 32) name = name.Substring(0, 32);
             var key = UnityEditor.EditorPrefs.GetString("Deloadify.DevKey", "");
-            return Api.Post<Session>("/v1/dev-login", new DevName { name = name }, null, key);
+            return Api.Post<Session>("/v1/dev-login", new DevName { name = name, version = UnityEngine.Application.version }, null, key);
 #else
             throw new InvalidOperationException();
 #endif
@@ -238,9 +250,27 @@ namespace Deloadify
             var report = await Task.Run(() => Scanner.Scan("", rules, false));
             if (!LoggedIn || nextBeat == DateTime.MaxValue) return;
             var clean = report.IsClean && report.rules.Count == 0;
-            if (clean || flagged) PlanScan();
-            else nextBeat = DateTime.UtcNow;
+            PlanScan();
+            if (!clean && !flagged) nextBeat = DateTime.UtcNow;
             flagged = !clean;
+            await Ping();
+        }
+
+        static async Task Ping()
+        {
+            try
+            {
+                var pong = await Api.Post<Pong>("/v1/ping", null, token);
+                if (pong.recheck && nextBeat != DateTime.MaxValue) nextBeat = DateTime.UtcNow;
+            }
+            catch (ApiException error) when (error.Status == 401 || error.Blocked)
+            {
+                await Recover(error);
+            }
+            catch (ApiException error)
+            {
+                Debug.LogWarning("Deloadify: ping failed: " + error.Code);
+            }
         }
 
         static async Task<Proof> Prove()
@@ -324,6 +354,7 @@ namespace Deloadify
             }
             if (!error.Blocked) return;
             token = null;
+            VaultKey = null;
             nextBeat = DateTime.MaxValue;
             nextScan = DateTime.MaxValue;
             PlayFabSettings.staticPlayer.ForgetAllCredentials();

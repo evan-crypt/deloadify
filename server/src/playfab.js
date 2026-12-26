@@ -1,6 +1,8 @@
 import { Refused, offline } from './errors.js';
 import { send } from './upstream.js';
 
+const logins = ['LoginWithCustomID', 'LoginWithAndroidDeviceID', 'RegisterPlayFabUser'];
+
 export class PlayFab {
   constructor(config, base = `https://${config.titleId}.playfabapi.com`) {
     this.base = base;
@@ -63,6 +65,18 @@ export class PlayFab {
     const ban = { PlayFabId: id, Reason: reason };
     if (hours) ban.DurationInHours = hours;
     return this.call('/Server/BanUsers', { Bans: [ban] });
+  }
+
+  async isBanned(id) {
+    const data = await this.call('/Server/GetUserBans', { PlayFabId: id });
+    return (data.BanData ?? []).some((ban) => ban.Active);
+  }
+
+  async isLocked() {
+    const { Statements } = await this.call('/Admin/GetPolicy', { PolicyName: 'ApiPolicy' });
+    return logins.every((name) =>
+      Statements.some((rule) => rule.Resource === `pfrn:api--/Client/${name}` && rule.Effect === 'Deny'),
+    );
   }
 
   unban(id) {

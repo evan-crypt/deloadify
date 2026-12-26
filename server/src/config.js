@@ -12,7 +12,7 @@ const required = [
   'ADMIN_KEY',
 ];
 
-const secrets = ['JWT_SECRET', 'PHOTON_KEY', 'ADMIN_KEY', 'DEV_KEY'];
+const secrets = ['JWT_SECRET', 'PHOTON_KEY', 'ADMIN_KEY', 'DEV_KEY', 'CONTENT_KEY'];
 
 function readCerts(value) {
   return value
@@ -89,6 +89,7 @@ export function readConfig(env) {
     photonKey: value('PHOTON_KEY'),
     adminKey: value('ADMIN_KEY'),
     devKey: value('DEV_KEY'),
+    contentKey: value('CONTENT_KEY'),
     alertUrl: value('ALERT_URL'),
     dataDir: value('DATA_DIR') || value('RAILWAY_VOLUME_MOUNT_PATH'),
     trustProxy: Boolean(env.RAILWAY_ENVIRONMENT_ID) || value('TRUST_PROXY') === 'true',

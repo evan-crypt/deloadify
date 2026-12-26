@@ -27,7 +27,7 @@ for (const [name, label] of questions) {
 }
 prompt.close();
 
-for (const name of ['JWT_SECRET', 'PHOTON_KEY', 'ADMIN_KEY', 'DEV_KEY']) {
+for (const name of ['JWT_SECRET', 'PHOTON_KEY', 'ADMIN_KEY', 'DEV_KEY', 'CONTENT_KEY']) {
   values[name] = randomBytes(32).toString('hex');
 }
 values.ALLOW_SIDELOAD = 'true';

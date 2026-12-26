@@ -20,7 +20,7 @@ Anti-cheat for Unity games on Meta Quest. It checks the headset while your loadi
 4. Your server sends the signed statement to Meta to be verified, then judges the report.
 5. If everything passes, the server logs the player into PlayFab and returns a 15-minute JWT. The JWT is tied to a key in the headset's Android Keystore, and every request must be signed with it, so a stolen JWT is useless on another device.
 6. To join Photon, the game trades the JWT for a ticket that lasts 60 seconds and works once. Photon asks your server whether the ticket is real.
-7. The whole check runs again at a random time every 6 to 12 minutes. A quick scan runs every 30 to 90 seconds in between and triggers a full check if it finds something new.
+7. The whole check runs again at a random time every 6 to 12 minutes. A quick scan and a signed ping run every 30 to 90 seconds in between. A player whose pings stop counts as gone after 4 minutes: they can't join Photon rooms, and honest players hide them and move away.
 
 The scanner is written in C and asks the Linux kernel directly, because the usual system functions are the first thing Frida scripts replace. It also compares the game's running code with the installed file byte by byte.
 
@@ -48,6 +48,19 @@ A modded game can skip the loading screen, but it still has no PlayFab login and
 | Joining a room after checks stopped | Refused by your server through a Photon webhook |
 | Copied JWT or replayed request | Your server |
 
+### What happens if someone turns it off
+
+| They try to | Result |
+| --- | --- |
+| Remove Deloadify from the game | The APK is modified, so Meta's check fails. No session, no PlayFab login and no Photon ticket. |
+| Block or remove PlayFab in the game | Nothing changes. Your server logs in to PlayFab and checks bans itself, and it refuses everyone if that login fails. |
+| Stop Deloadify after joining | Pings stop, and the player counts as gone after 4 minutes. |
+| Delete their PlayFab account | Your server's own ban list also covers their Meta account. |
+| Make a new account | Refused on the banned headset. |
+| Play offline with a patched copy | They can, except for content you [locked](#lock-game-content). |
+
+This depends on the Photon settings in step 8. With anonymous clients on, people can skip all of it. The dashboard lists unsafe settings under **Not safe yet**.
+
 ## What it can and can't stop
 
 The checks decided by Meta are the strong ones, because the answer doesn't come from your game. The in-game scan is built to make a bypass slow and annoying, but it runs on a headset the player owns. Someone skilled with enough time can still study it and forge a clean report.
@@ -57,6 +70,7 @@ No anti-cheat makes a game impossible to mod. These gaps remain:
 - A new exploit that Meta can't detect yet can pass attestation.
 - `MotionGuard` and `RpcGuard` catch obvious cheats. They don't know your rules for hits, tags or scores, so your own code still has to check those.
 - A cheater who controls the genuine game while it runs can still use its signing key on that same headset.
+- Someone can point a copy of your game at their own Photon app and play there with other cheaters. They can't reach your real players.
 - Someone who keeps an untouched copy of an OBB file can hash that copy instead. The file check catches simple edits, not experts.
 - Changes to game data, such as an edited health value, are not detected. Only changed code is.
 - Photon keeps a player connected until they leave. `RoomGuard` hides players whose checks stopped and moves everyone else to a new private room, but it can't force a modified game to disconnect.
@@ -363,6 +377,28 @@ await runner.StartGame(new StartGameArgs
 
 Listen to `Guard.Kicked` and shut down the runner there. Add the provider from step 8 to your Fusion app in the dashboard.
 
+### Lock game content
+
+Locked files are encrypted, and the game only gets the key after your server accepts the headset. If you lock something the game can't run without, a copy with Deloadify removed won't work, even offline.
+
+1. Add `CONTENT_KEY` to `server/.env` and Railway, with the same value of at least 32 random characters. New setups already have one.
+2. Keep the original files outside your `Assets` folder, so they don't end up in the build. From the `server` folder run:
+
+```bash
+npm run lock -- 1.4.0 PROJECT/Assets/StreamingAssets/Deloadify shop.json weapons.bundle
+```
+
+3. Load them in the game:
+
+```csharp
+var data = await Vault.Load("weapons.bundle");
+var bundle = AssetBundle.LoadFromMemory(data);
+```
+
+The version must match the game's version exactly, because every version has its own key. Run the command again for every release. Files are opened in memory, so lock small important ones instead of your whole game.
+
+Someone who gets past the headset check once can still copy the key for that version. Never put secrets in a locked file.
+
 ## Banning players
 
 Run these from the `server` folder. The player ID is the PlayFab ID.
@@ -373,11 +409,15 @@ Ban for 24 hours:
 npm run ban -- PLAYER_ID --reason "Speed hacks" --hours 24
 ```
 
-Ban forever, including the headset:
+Ban forever:
 
 ```bash
-npm run ban -- PLAYER_ID --reason "Speed hacks" --device
+npm run ban -- PLAYER_ID --reason "Speed hacks"
 ```
+
+A ban covers the PlayFab account, the Meta account and the headset. If family members share the headset, add `--account-only` so they can keep playing.
+
+If PlayFab is down, the command fails, but the accounts your server knows are already blocked. Run it again later to finish the ban. Bans made in PlayFab's own website also work, and reach players who are in the game at their next full check.
 
 Add `--later` to queue a ban instead. Cheaters then can't tell which cheat got them caught. Ban everyone in the queue with:
 
@@ -393,7 +433,7 @@ Undo a ban:
 npm run ban -- PLAYER_ID --undo --ban-id BAN_ID
 ```
 
-`--device` puts the headset on your server's own ban list, which works right away. The list lasts up to 30 days, because Meta gives each headset a new ID every 30 days.
+Headset bans go on your server's own list, which works right away. That list lasts up to 30 days, because Meta gives each headset a new ID every 30 days.
 
 For longer headset bans, request **Device Ban** in Meta's Data Use Checkup. Once it is approved, the same command also bans the headset with Meta and prints a `banId`. Save it, because you need it to undo that ban. Otherwise leave out `--ban-id`.
 
@@ -403,6 +443,7 @@ Failed checks never ban anyone automatically. The player is only refused, so a f
 
 Open `https://YOUR-DOMAIN/admin` and enter your `ADMIN_KEY`.
 
+- **Not safe yet** lists settings that leave a way in, such as open PlayFab logins or players in Photon without Deloadify.
 - **Players to review** lists everyone with failed checks or reports in the last 30 days, highest score first. The score only sorts the list and never bans anyone. Names starting with `meta-` never got past their first check, so they have no account to ban.
 - **Show clips** replays the last few seconds of movement before a `MotionGuard` report, from above and from the side. Clips come from another player's game, so treat them as a witness, not proof.
 - **Recheck now** gives a player three minutes to pass a new full check.
@@ -480,6 +521,9 @@ Players see a short message. The real reason is in the Railway logs, on a line w
 | `Editor login refused` | `DEV_KEY` in **Deloadify > Setup** doesn't match Railway. |
 | `Could not verify your Meta account` | Check the App ID in Unity, and that the account owns the app or is invited to its channel. |
 | `Set PublishUserId = true` | Add it to the `RoomOptions` where the room is created. |
+| `intruder` | Someone was in Photon without an active session. Check that anonymous clients are off in step 8. |
+| `evasion` | A new account tried to log in on a banned headset. It was refused. |
+| `ban_check_skipped` | PlayFab didn't answer during a recheck. Your server's own ban list still applied. |
 | `rule:` | A live rule on `block` matched. If it is wrong, remove it in the dashboard. |
 | `files:` | An OBB file doesn't match its fingerprint. Run `npm run files` again if you rebuilt that version. |
 | `report is incomplete` | The build and server are from different versions. |
@@ -489,7 +533,7 @@ Players see a short message. The real reason is in the Railway logs, on a line w
 | `Cannot write to` | Add `RAILWAY_RUN_UID` = `0`, or check the volume's mount path. |
 | `PlayFab ... NotAuthorizedByTitle` in the game | The API is locked. Add it to `server/playfab-allow.json` and run the lockdown again. |
 | `reward_unpaid` | PlayFab didn't confirm the payment. Check the player's balance before paying by hand. |
-| Everyone gets `busy` | More than 60 requests a minute came from one address. |
+| Everyone gets `busy` | More than 120 requests a minute came from one address. |
 
 ### False alarms
 
@@ -520,6 +564,7 @@ Meta allows 100 attestations an hour and 200 a day per headset. Normal play uses
 | `SCAN_MODE` | No | `watch` only logs scan problems. `block`, the default, refuses them. |
 | `REPORTS_TO_KICK` | No | Different headsets needed to suspend a player. Empty or `0` never suspends. |
 | `ALERT_URL` | No | Discord webhook address for alerts |
+| `CONTENT_KEY` | No | Makes the keys for locked content. Changing it breaks files you already locked. |
 | `DATA_DIR` | No | Folder for saved history. Railway volumes are found by themselves. |
 | `MIN_VERSION` | No | Refuses older game versions, for example `1.4.0` |
 

@@ -21,6 +21,7 @@ export const env = {
   PHOTON_KEY: 'p'.repeat(64),
   ADMIN_KEY: 'a'.repeat(64),
   DEV_KEY: 'd'.repeat(64),
+  CONTENT_KEY: 'c'.repeat(64),
 };
 export const clean = {
   v: 3,
@@ -88,6 +89,7 @@ function fakePlayFab(state) {
       const body = JSON.parse(text);
       const reply = (data) => response.end(JSON.stringify({ code: 200, data }));
       const refuse = (error) => response.end(JSON.stringify({ code: 400, error }));
+      if (state.playfabDown) return refuse('ServiceUnavailable');
       if (request.headers['x-secretkey'] !== env.PLAYFAB_SECRET) return refuse('NotAuthorized');
       switch (request.url) {
         case '/Server/LoginWithServerCustomId': {
@@ -113,6 +115,8 @@ function fakePlayFab(state) {
         case '/Server/BanUsers':
           state.banned.add(body.Bans[0].PlayFabId);
           return reply({ BanData: [] });
+        case '/Server/GetUserBans':
+          return reply({ BanData: state.banned.has(body.PlayFabId) ? [{ Active: true }] : [{ Active: false }] });
         case '/Server/RevokeAllBansForUser':
           state.banned.delete(body.PlayFabId);
           return reply({ BanData: [] });

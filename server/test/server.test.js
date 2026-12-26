@@ -9,6 +9,7 @@ import { after, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { readConfig, readRewards } from '../src/config.js';
+import { History } from '../src/history.js';
 import { sign, verify } from '../src/jwt.js';
 import { clean, env, listen, start, stopAll } from './helpers.js';
 
@@ -263,11 +264,11 @@ test('a ban ends the session, blocks login and can be undone', async () => {
 
 test('editor login needs DEV_KEY and is off without it', async () => {
   const app = await start();
-  const dev = (key) => app.post('/v1/dev-login', { name: 'sam' }, { 'x-dev-key': key });
+  const dev = (key) => app.post('/v1/dev-login', { name: 'sam', version: '1.2.0' }, { 'x-dev-key': key });
   assert.equal((await dev(env.DEV_KEY)).body.playfab.id, 'PF-dev-sam');
   assert.equal((await dev('wrong')).status, 403);
   const live = await start({ DEV_KEY: '' });
-  assert.equal((await live.post('/v1/dev-login', { name: 'sam' }, { 'x-dev-key': '' })).status, 403);
+  assert.equal((await live.post('/v1/dev-login', { name: 'sam', version: '1.2.0' }, { 'x-dev-key': '' })).status, 403);
 });
 
 test('JWTs refuse changes, other algorithms, audiences and secrets', () => {
@@ -290,7 +291,7 @@ test('bad requests, floods and secrets are handled', async () => {
   assert.equal(big.status, 413);
   assert.equal((await fetch(`${app.url}/nope`)).status, 404);
   let last;
-  for (let i = 0; i < 61; i += 1) last = await app.post('/v1/challenge');
+  for (let i = 0; i < 121; i += 1) last = await app.post('/v1/challenge');
   assert.equal(last.status, 429);
   await app.photon('secret-ticket', 'secret-key');
   assert.doesNotMatch(JSON.stringify(app.state.logs), /secret-/);
@@ -536,4 +537,90 @@ test('alerts are grouped and cannot break out of their block', async () => {
   assert.match(got[0].content, /scan: meta-42/);
   assert.equal(got[0].content.split('```').length, 3);
   assert.deepEqual(got[0].allowed_mentions, { parse: [] });
+});
+
+test('a ban holds without PlayFab and covers the Meta account and headset', async () => {
+  const app = await start();
+  const { token } = (await app.login()).body;
+  app.state.playfabDown = true;
+  const ban = { playerId: 'PF-meta-42', reason: 'cheating' };
+  assert.equal((await app.post('/v1/admin/ban', ban, admin)).status, 503);
+  assert.equal((await app.post('/v1/ticket', {}, app.bearer(token))).status, 401);
+  assert.equal((await app.login({ device: 'device-2' })).body.error, 'banned');
+  app.state.playfabDown = false;
+  app.state.banned.clear();
+  assert.equal((await app.login({ device: 'device-2' })).body.error, 'banned');
+
+  await app.post('/v1/admin/ban', ban, admin);
+  assert.equal((await app.login({ userId: '77' })).body.error, 'banned');
+  const { players } = (await app.post('/v1/admin/review', {}, admin)).body;
+  assert.equal(players[0].events[0].kind, 'evasion');
+  await app.post('/v1/admin/unban', { playerId: 'PF-meta-42' }, admin);
+  assert.equal((await app.login()).status, 200);
+});
+
+test('a ban made in PlayFab ends the session at the next recheck', async () => {
+  const app = await start();
+  const { token } = (await app.login()).body;
+  app.state.banned.add('PF-meta-42');
+  const beat = await app.post('/v1/beat', await app.proof(), app.bearer(token));
+  assert.equal(beat.body.error, 'banned');
+  assert.equal((await app.post('/v1/ticket', {}, app.bearer(token))).status, 401);
+});
+
+test('stopping Deloadify during play is noticed within minutes', async () => {
+  const app = await start();
+  app.state.now += 16 * 60_000;
+  const { token } = (await app.login()).body;
+  const { ticket } = (await app.post('/v1/ticket', {}, app.bearer(token))).body;
+  app.state.now += 3 * 60_000;
+  assert.equal((await app.post('/v1/ping', {}, app.bearer(token))).status, 200);
+  app.state.now += 3 * 60_000;
+  assert.equal(await app.hook('before', 'PF-meta-42'), 0);
+  app.state.now += 2 * 60_000;
+  assert.equal(await app.hook('before', 'PF-meta-42'), 1);
+  assert.equal((await app.photon(ticket)).ResultCode, 2);
+  assert.equal((await app.post('/v1/ping', {}, app.bearer(token))).status, 200);
+  assert.equal(await app.hook('before', 'PF-meta-42'), 0);
+});
+
+test('players who enter Photon without Deloadify are flagged', async () => {
+  const app = await start();
+  app.state.now += 16 * 60_000;
+  await app.hook('create', 'made-up');
+  await app.hook('create', undefined);
+  const { players } = (await app.post('/v1/admin/review', {}, admin)).body;
+  assert.deepEqual(players.map((player) => player.playerId).sort(), ['made-up', 'unknown']);
+  const { warnings } = (await app.post('/v1/admin/settings', {}, admin)).body;
+  assert.match(warnings.join(), /DEV_KEY[\s\S]*without Deloadify[\s\S]*npm run lockdown/);
+});
+
+test('a restart keeps real players and trusts nobody else', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'deloadify-'));
+  try {
+    const app = await start({ DATA_DIR: folder });
+    await app.login();
+    app.service.history.close();
+    for (const minutes of [20, 21, 45]) {
+      const file = new History(folder, () => app.state.now + minutes * 60_000);
+      assert.equal(file.map('awake', true).get('PF-meta-42'), true);
+      file.close();
+    }
+    const next = await start({ DATA_DIR: folder });
+    assert.equal(await next.hook('before', 'PF-meta-42'), 0);
+    assert.equal(await next.hook('before', 'made-up'), 1);
+    next.service.history.close();
+  } finally {
+    rmSync(folder, { recursive: true });
+  }
+});
+
+test('the vault key depends on the attested version', async () => {
+  const app = await start();
+  const { vault } = (await app.login()).body;
+  assert.match(vault, /^[0-9a-f]{64}$/);
+  const edit = (claims) => (claims.app_state.version = '1.3.0');
+  assert.notEqual((await app.login({ edit })).body.vault, vault);
+  const none = await start({ CONTENT_KEY: '' });
+  assert.equal((await none.login()).body.vault, '');
 });

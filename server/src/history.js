@@ -3,15 +3,16 @@ import { DatabaseSync } from 'node:sqlite';
 import { ExpiringMap } from './store.js';
 
 const life = 30 * 24 * 3_600_000;
-const weights = { suspended: 40, scan: 25, headset: 15, report: 10, rule: 5 };
+const weights = { suspended: 40, scan: 25, headset: 15, report: 10, rule: 5, evasion: 30, intruder: 40 };
 
 class SavedMap extends ExpiringMap {
-  constructor(db, name, clock) {
+  constructor(db, name, clock, gap) {
     super(clock);
     this.name = name;
     const rows = db.prepare('SELECT key, value, until FROM items WHERE map = ?').all(name);
-    for (const { key, value, until } of rows) super.set(key, JSON.parse(value), until - clock());
+    for (const { key, value, until } of rows) super.set(key, JSON.parse(value), until + gap - clock());
     this.save = db.prepare('INSERT OR REPLACE INTO items (map, key, value, until) VALUES (?, ?, ?, ?)');
+    if (gap) db.prepare('UPDATE items SET until = until + ? WHERE map = ?').run(gap, name);
     this.drop = db.prepare('DELETE FROM items WHERE map = ? AND key = ?');
   }
 
@@ -55,11 +56,21 @@ export class History {
     this.tally = this.db.prepare(
       'INSERT INTO counts VALUES (?, ?, 1) ON CONFLICT (day, kind) DO UPDATE SET count = count + 1',
     );
+    const alive = this.db.prepare("SELECT value FROM items WHERE map = 'alive'").get();
+    this.known = Boolean(alive);
+    this.gap = alive ? Math.max(0, clock() - Number(alive.value)) : 0;
+    this.beat();
     this.insert = this.db.prepare('INSERT INTO events VALUES (?, ?, ?, ?)');
   }
 
-  map(name) {
-    return new SavedMap(this.db, name, this.clock);
+  beat() {
+    this.db
+      .prepare("INSERT OR REPLACE INTO items VALUES ('alive', 'alive', ?, 0)")
+      .run(String(this.clock()));
+  }
+
+  map(name, keepAlive = false) {
+    return new SavedMap(this.db, name, this.clock, keepAlive ? this.gap : 0);
   }
 
   count(kind) {

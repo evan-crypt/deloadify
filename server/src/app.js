@@ -47,7 +47,7 @@ async function readBody(request, limit = maxBody) {
 }
 
 export function createApp(service, config, log = service.log) {
-  const limiter = new Limiter(60, 60_000, service.clock);
+  const limiter = new Limiter(120, 60_000, service.clock);
 
   const player = ({ request, path, text }) => {
     const { headers } = request;
@@ -76,6 +76,7 @@ export function createApp(service, config, log = service.log) {
       return service.devLogin(body);
     },
     '/v1/beat': (call) => service.beat(player(call), call.body),
+    '/v1/ping': (call) => service.ping(player(call)),
     '/v1/ticket': (call) => service.ticket(player(call)),
     '/v1/players': (call) => service.roommates(player(call), call.body),
     '/v1/move': (call) => service.move(player(call), call.body),
@@ -91,7 +92,10 @@ export function createApp(service, config, log = service.log) {
     '/v1/admin/rule': staff('owner', (body) => service.staff.setRule(body)),
     '/v1/admin/person': staff('owner', (body) => service.staff.setPerson(body)),
     '/v1/admin/files': staff('owner', (body) => service.staff.setFiles(body)),
-    '/v1/admin/settings': staff('owner', () => service.staff.show()),
+    '/v1/admin/settings': staff('owner', async () => ({
+      ...service.staff.show(),
+      warnings: await service.warnings(),
+    })),
   };
 
   async function hook(request, name) {
@@ -99,7 +103,7 @@ export function createApp(service, config, log = service.log) {
       log({ event: 'photon_refused', reason: 'webhook X-Key does not match PHOTON_KEY' });
       return { ResultCode: 3, Message: 'Not configured' };
     }
-    return service.rooms.hook(name, (await readBody(request)).body);
+    return service.hook(name, (await readBody(request)).body);
   }
 
   function photon(query) {

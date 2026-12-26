@@ -10,6 +10,7 @@
     "lockdown": "node --env-file-if-exists=.env scripts/lockdown.js",
     "ban": "node --env-file-if-exists=.env scripts/ban.js",
     "files": "node --env-file-if-exists=.env scripts/files.js",
+    "lock": "node --env-file-if-exists=.env scripts/lock.js",
     "test": "node --test"
   }
 }

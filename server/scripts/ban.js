@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util';
 
 const usage = `Usage:
-  npm run ban -- PLAYER_ID --reason "Speed hacks" [--hours 24] [--device] [--later]
+  npm run ban -- PLAYER_ID --reason "Speed hacks" [--hours 24] [--account-only] [--later]
   npm run ban -- PLAYER_ID --undo [--ban-id BAN_ID]
   npm run ban -- --wave`;
 
@@ -15,7 +15,8 @@ const { values, positionals } = parseArgs({
   options: {
     reason: { type: 'string' },
     hours: { type: 'string', default: '0' },
-    device: { type: 'boolean', default: false },
+    device: { type: 'boolean', default: true },
+    'account-only': { type: 'boolean', default: false },
     later: { type: 'boolean', default: false },
     wave: { type: 'boolean', default: false },
     undo: { type: 'boolean', default: false },
@@ -34,7 +35,7 @@ let body = {
   playerId,
   reason: values.reason,
   hours: Number(values.hours),
-  device: values.device,
+  device: !values['account-only'],
   later: values.later,
 };
 if (values.undo) [path, body] = ['unban', { playerId, banId: values['ban-id'] }];
