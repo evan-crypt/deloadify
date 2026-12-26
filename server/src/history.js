@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { ExpiringMap } from './store.js';
 
 const life = 30 * 24 * 3_600_000;
-const weights = { suspended: 40, scan: 25, headset: 15, report: 10 };
+const weights = { suspended: 40, scan: 25, headset: 15, report: 10, rule: 5 };
 
 class SavedMap extends ExpiringMap {
   constructor(db, name, clock) {
@@ -41,11 +41,20 @@ export class History {
         CREATE TABLE IF NOT EXISTS events (
           time INTEGER, kind TEXT, player TEXT, reason TEXT
         );
+        CREATE TABLE IF NOT EXISTS counts (
+          day TEXT, kind TEXT, count INTEGER, PRIMARY KEY (day, kind)
+        );
+        CREATE TABLE IF NOT EXISTS actions (
+          time INTEGER, name TEXT, action TEXT, detail TEXT
+        );
         CREATE INDEX IF NOT EXISTS event_players ON events (player, time);
       `);
     } catch (error) {
       throw new Error(`Cannot write to ${file}: ${error.message}`);
     }
+    this.tally = this.db.prepare(
+      'INSERT INTO counts VALUES (?, ?, 1) ON CONFLICT (day, kind) DO UPDATE SET count = count + 1',
+    );
     this.insert = this.db.prepare('INSERT INTO events VALUES (?, ?, ?, ?)');
   }
 
@@ -53,12 +62,33 @@ export class History {
     return new SavedMap(this.db, name, this.clock);
   }
 
+  count(kind) {
+    this.tally.run(new Date(this.clock()).toISOString().slice(0, 10), kind);
+  }
+
+  counts() {
+    const first = new Date(this.clock() - 13 * 24 * 3_600_000).toISOString().slice(0, 10);
+    return this.db.prepare('SELECT * FROM counts WHERE day >= ? ORDER BY day, kind').all(first);
+  }
+
+  act(name, action, detail) {
+    const text = JSON.stringify(detail).slice(0, 500);
+    this.db.prepare('INSERT INTO actions VALUES (?, ?, ?, ?)').run(this.clock(), name, action, text);
+  }
+
+  actions() {
+    return this.db.prepare('SELECT * FROM actions ORDER BY time DESC LIMIT 50').all();
+  }
+
   add(kind, playerId, reason) {
+    this.count(kind);
     this.insert.run(this.clock(), kind, playerId, reason.slice(0, 500));
   }
 
   prune() {
-    this.db.prepare('DELETE FROM events WHERE time < ?').run(this.clock() - life);
+    const old = this.clock() - life;
+    this.db.prepare('DELETE FROM events WHERE time < ?').run(old);
+    this.db.prepare('DELETE FROM actions WHERE time < ?').run(old);
   }
 
   review(limit = 100) {

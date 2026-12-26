@@ -22,6 +22,8 @@ namespace Deloadify
         {
             public string nonce;
             public string drill;
+            public string rules;
+            public int[] seeds;
         }
 
         [Serializable]
@@ -29,6 +31,7 @@ namespace Deloadify
         {
             public string playerId;
             public string kind;
+            public float[] points;
         }
 
         [Serializable]
@@ -95,6 +98,7 @@ namespace Deloadify
         class DeadPlayers
         {
             public string[] dead;
+            public bool recheck;
         }
 
         public static event Action<string> Kicked;
@@ -110,6 +114,7 @@ namespace Deloadify
         static DateTime nextScan;
         static bool beating;
         static bool flagged;
+        static string rules = "";
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         static void Clear()
@@ -122,6 +127,7 @@ namespace Deloadify
             userId = null;
             beating = false;
             flagged = false;
+            rules = "";
             nextBeat = DateTime.MaxValue;
             nextScan = DateTime.MaxValue;
         }
@@ -144,7 +150,9 @@ namespace Deloadify
 
         public static async Task<string[]> GetDead(string[] ids)
         {
-            return (await Call<DeadPlayers>("/v1/players", new Players { ids = ids })).dead;
+            var reply = await Call<DeadPlayers>("/v1/players", new Players { ids = ids });
+            if (reply.recheck && nextBeat != DateTime.MaxValue) nextBeat = DateTime.UtcNow;
+            return reply.dead;
         }
 
         public static async Task<string> GetMove(string room, string[] ids)
@@ -152,11 +160,12 @@ namespace Deloadify
             return (await Call<Move>("/v1/move", new Move { room = room, ids = ids })).room;
         }
 
-        public static async void Report(string playerId, string kind)
+        public static async void Report(string playerId, string kind, float[] points = null)
         {
             try
             {
-                await Call<Accusation>("/v1/report", new Accusation { playerId = playerId, kind = kind });
+                var body = new Accusation { playerId = playerId, kind = kind, points = points };
+                await Call<Accusation>("/v1/report", body);
             }
             catch (Exception error)
             {
@@ -226,17 +235,25 @@ namespace Deloadify
         static async Task LightScan()
         {
             nextScan = DateTime.MaxValue;
-            var report = await Task.Run(() => Scanner.Scan("", false));
+            var report = await Task.Run(() => Scanner.Scan("", rules, false));
             if (!LoggedIn || nextBeat == DateTime.MaxValue) return;
-            if (report.IsClean || flagged) PlanScan();
+            var clean = report.IsClean && report.rules.Count == 0;
+            if (clean || flagged) PlanScan();
             else nextBeat = DateTime.UtcNow;
-            flagged = !report.IsClean;
+            flagged = !clean;
         }
 
         static async Task<Proof> Prove()
         {
             var challenge = await Api.Post<Challenge>("/v1/challenge", null);
-            var scan = await Task.Run(() => Scanner.Scan(challenge.drill, true));
+            rules = challenge.rules ?? "";
+            var folder = GameFiles.Folder;
+            var scan = await Task.Run(() =>
+            {
+                var result = Scanner.Scan(challenge.drill, rules, true);
+                result.files = GameFiles.Check(folder, challenge.seeds);
+                return result;
+            });
             var report = JsonUtility.ToJson(scan);
             var key = await HeadsetKey.Get();
             var attestation = await Quest.Attest(Bind(challenge.nonce, report, key));

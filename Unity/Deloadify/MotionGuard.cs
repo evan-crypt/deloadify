@@ -8,6 +8,7 @@ namespace Deloadify
     public class MotionGuard : MonoBehaviourPun
     {
         const float Step = 0.1f;
+        const int ClipSize = 60;
 
         [Header("Speed")]
         public Transform tracked;
@@ -36,6 +37,7 @@ namespace Deloadify
 
         static readonly Dictionary<int, MotionGuard> players = new Dictionary<int, MotionGuard>();
 
+        readonly List<Vector4> path = new List<Vector4>();
         readonly Tally speeding = new Tally();
         readonly Tally jumping = new Tally();
         readonly Tally reaching = new Tally();
@@ -65,6 +67,7 @@ namespace Deloadify
             if (tracked == null) tracked = transform;
             actor = photonView.OwnerActorNr;
             players[actor] = this;
+            path.Clear();
             Restart();
         }
 
@@ -86,6 +89,8 @@ namespace Deloadify
             if (photonView.IsMine || elapsed < Step) return;
 
             var now = tracked.position;
+            if (path.Count == ClipSize) path.RemoveAt(0);
+            path.Add(new Vector4(now.x, now.y, now.z, Time.time));
             if (Vector3.Distance(now, last) > maxJump + maxSpeed * elapsed)
             {
                 if (!IsRespawn(now) && jumping.Hit(Time.time, jumpsToReport, jumpSeconds, 0.5f)) Report("teleport");
@@ -157,7 +162,25 @@ namespace Deloadify
         void Report(string kind)
         {
             var owner = photonView.Owner;
-            if (owner != null && !string.IsNullOrEmpty(owner.UserId)) Guard.Report(owner.UserId, kind);
+            if (owner != null && !string.IsNullOrEmpty(owner.UserId)) Guard.Report(owner.UserId, kind, GetClip());
+        }
+
+        float[] GetClip()
+        {
+            var points = new float[path.Count * 4];
+            for (var i = 0; i < path.Count; i++)
+            {
+                points[i * 4] = Round(path[i].x);
+                points[i * 4 + 1] = Round(path[i].y);
+                points[i * 4 + 2] = Round(path[i].z);
+                points[i * 4 + 3] = Round(path[i].w - path[0].w);
+            }
+            return points;
+        }
+
+        static float Round(float value)
+        {
+            return Mathf.Round(value * 100) / 100;
         }
     }
 }

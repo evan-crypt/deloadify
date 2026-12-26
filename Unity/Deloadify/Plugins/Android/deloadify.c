@@ -121,6 +121,27 @@ static int contains_any(const char *text, const char *const *parts)
     return 0;
 }
 
+static void add(Output *output, const char *kind, const char *value);
+
+static void check_rules(Output *output, const char *rules, const char *text)
+{
+    char rule[96];
+    while (*rules) {
+        int used = 0;
+        while (*rules && *rules != '\n') {
+            if (used < (int)sizeof(rule) - 1) rule[used++] = *rules;
+            rules++;
+        }
+        if (*rules) rules++;
+        rule[used] = 0;
+        if (!used) continue;
+        if (text ? contains(text, rule)
+                 : rule[0] == '/' && kernel(SYS_faccessat, AT_FDCWD, (long)rule, F_OK, 0) == 0) {
+            add(output, "rule", rule);
+        }
+    }
+}
+
 static int starts_any(const char *text, const char *const *prefixes)
 {
     for (; *prefixes; prefixes++) {
@@ -246,7 +267,7 @@ static int matches_file(const Region *region)
     return same;
 }
 
-int dl_scan(const char *drill, int deep, char *text, int size);
+int dl_scan(const char *drill, const char *rules, int deep, char *text, int size);
 
 static int find_own_folder(char *folder)
 {
@@ -281,13 +302,15 @@ static void check_code(Output *output, const Region *region, const char *folder,
     if (!matches_file(region)) add(output, "patched", region->path);
 }
 
-static void check_region(Output *output, const Region *region, const char *folder, const char *drill, int deep)
+static void check_region(Output *output, const Region *region, const char *folder, const char *drill,
+                         const char *rules, int deep)
 {
     const char *path = region->path;
     if (drill[0] && contains(path, drill)) {
         add(output, "drill", "map");
         return;
     }
+    check_rules(output, rules, path);
     if (contains_any(path, hook_files)) add(output, "hooks", path);
     if (region->access[2] != 'x') return;
 
@@ -302,7 +325,7 @@ static void check_region(Output *output, const Region *region, const char *folde
     }
 }
 
-static int scan_maps(Output *output, const char *drill, int deep)
+static int scan_maps(Output *output, const char *drill, const char *rules, int deep)
 {
     char line[LINE_SIZE];
     char folder[LINE_SIZE];
@@ -313,13 +336,13 @@ static int scan_maps(Output *output, const char *drill, int deep)
     Reader reader = { .fd = open_file("/proc/self/maps") };
     if (reader.fd < 0) return 0;
     while (next_line(&reader, line)) {
-        if (read_region(line, &region)) check_region(output, &region, folder, drill, deep);
+        if (read_region(line, &region)) check_region(output, &region, folder, drill, rules, deep);
     }
     close_file(reader.fd);
     return 1;
 }
 
-static void check_thread(Output *output, const char *id, const char *drill)
+static void check_thread(Output *output, const char *id, const char *drill, const char *rules)
 {
     char path[64];
     char name[LINE_SIZE];
@@ -333,11 +356,12 @@ static void check_thread(Output *output, const char *id, const char *drill)
     if (next_line(&reader, name)) {
         if (drill[0] && contains(name, drill)) add(output, "drill", "thread");
         else if (contains_any(name, hook_threads)) add(output, "hooks", name);
+        check_rules(output, rules, name);
     }
     close_file(reader.fd);
 }
 
-static int scan_threads(Output *output, const char *drill)
+static int scan_threads(Output *output, const char *drill, const char *rules)
 {
     char data[2048] __attribute__((aligned(8)));
     int fd = open_file("/proc/self/task");
@@ -348,7 +372,7 @@ static int scan_threads(Output *output, const char *drill)
         for (long at = 0; at < count;) {
             const char *entry = data + at;
             const char *id = entry + 19;
-            if (id[0] >= '0' && id[0] <= '9') check_thread(output, id, drill);
+            if (id[0] >= '0' && id[0] <= '9') check_thread(output, id, drill, rules);
             at += *(const unsigned short *)(entry + 16);
         }
     }
@@ -417,9 +441,9 @@ static void *run_decoy(void *data)
     return NULL;
 }
 
-int dl_scan(const char *drill, int deep, char *text, int size)
+int dl_scan(const char *drill, const char *rules, int deep, char *text, int size)
 {
-    if (!drill || !text || size < 256) return 0;
+    if (!drill || !rules || !text || size < 256) return 0;
     Output output = { .text = text, .size = size };
     text[0] = 0;
 
@@ -437,12 +461,13 @@ int dl_scan(const char *drill, int deep, char *text, int size)
         while (threaded && !atomic_load(&decoy.ready)) sched_yield();
     }
 
-    int finished = scan_threads(&output, drill);
-    finished &= scan_maps(&output, drill, deep);
+    int finished = scan_threads(&output, drill, rules);
+    finished &= scan_maps(&output, drill, rules, deep);
     finished &= scan_mounts(&output);
     finished &= scan_tracer(&output);
     scan_root(&output);
     scan_port(&output);
+    check_rules(&output, rules, NULL);
     if (getenv("LD_PRELOAD")) add(&output, "hooks", "LD_PRELOAD");
 
     if (threaded) {

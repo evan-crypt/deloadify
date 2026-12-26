@@ -1,11 +1,13 @@
 import { randomBytes, randomInt, randomUUID } from 'node:crypto';
-import { bind, checkClaims, readReport } from './checks.js';
+import { Alerts } from './alerts.js';
+import { bind, checkClaims, readHits, readReport } from './checks.js';
 import { Devices } from './devices.js';
 import { Refused, badRequest, expired, reject } from './errors.js';
 import { History } from './history.js';
 import { sign, verify } from './jwt.js';
 import { checkSign, readKey } from './keys.js';
 import { Rooms } from './rooms.js';
+import { Staff } from './staff.js';
 import { ExpiringMap, Locks } from './store.js';
 
 const minute = 60_000;
@@ -23,6 +25,8 @@ const maxNonces = 100_000;
 const moveLife = 10 * minute;
 const day = 24 * 60 * minute;
 const queueLife = 90 * day;
+const clipLife = 30 * day;
+const recheckLife = 3 * minute;
 
 function need(value, name, max) {
   if (typeof value !== 'string' || !value || value.length > max) {
@@ -32,9 +36,9 @@ function need(value, name, max) {
 }
 
 export class Service {
-  constructor({ config, meta, playfab, rewards, history, clock = Date.now, log = () => {} }) {
+  constructor({ config, meta, playfab, rewards, history, alerts = new Alerts(), clock = Date.now, log = () => {} }) {
     history ??= new History('', clock);
-    Object.assign(this, { config, meta, playfab, rewards, history, clock, log });
+    Object.assign(this, { config, meta, playfab, rewards, history, alerts, clock, log });
     this.started = clock();
     this.nonces = new ExpiringMap(clock);
     this.sessions = history.map('sessions');
@@ -48,6 +52,9 @@ export class Service {
     this.ids = history.map('ids');
     this.queue = history.map('queue');
     this.moves = history.map('moves');
+    this.clips = history.map('clips');
+    this.rechecks = history.map('rechecks');
+    this.staff = new Staff(history);
     this.rooms = new Rooms(history.map('places'), (id) => this.isDead(id));
     this.locks = new Locks();
     this.devices = new Devices(playfab, this.locks, clock);
@@ -65,12 +72,19 @@ export class Service {
     if (this.nonces.size >= maxNonces) throw new Refused(429, 'busy');
     const nonce = randomBytes(32).toString('base64url');
     const drill = randomBytes(6).toString('hex');
-    this.nonces.set(nonce, drill, nonceLife);
-    return { nonce, drill };
+    const seeds = Array.from({ length: 8 }, () => randomInt(2 ** 31 - 1));
+    const rules = this.staff.rules();
+    this.nonces.set(nonce, { drill, seeds, rules }, nonceLife);
+    return { nonce, drill, seeds, rules: Object.keys(rules).join('\n') };
+  }
+
+  #record(kind, playerId, reason) {
+    this.history.add(kind, playerId, reason);
+    if (kind !== 'rule') this.alerts.add(kind, playerId, reason);
   }
 
   #note(kind, userId, reason) {
-    this.history.add(kind, this.ids.get(userId) ?? `meta-${userId}`, reason);
+    this.#record(kind, this.ids.get(userId) ?? `meta-${userId}`, reason);
   }
 
   async #checkHeadset(attestation, hash, userId) {
@@ -89,13 +103,17 @@ export class Service {
     const report = need(body.report, 'report', 8192);
     const attestation = need(body.attestation, 'attestation', 32768);
     const key = readKey(need(body.key, 'key', 256));
-    const drill = this.nonces.take(nonce);
-    if (!drill) throw expired('nonce is unknown or already used');
+    const asked = this.nonces.take(nonce);
+    if (!asked) throw expired('nonce is unknown or already used');
 
     const hash = bind(nonce, userId, report, key);
-    const deviceId = await this.#checkHeadset(attestation, hash, userId);
+    const { deviceId, version } = await this.#checkHeadset(attestation, hash, userId);
     if (await this.devices.isBanned(deviceId)) throw new Refused(403, 'banned', 'headset ban');
-    this.#judge(readReport(report, drill), deviceId, userId);
+    const problems = readReport(report, asked, this.staff.files.get(version));
+    if (problems[0] !== 'report is not JSON') {
+      for (const rule of readHits(report, asked.rules)) this.#note('rule', userId, `watched rule: ${rule}`);
+    }
+    this.#judge(problems, deviceId, userId);
     this.#countAccount(deviceId, userId);
     return { deviceId, key };
   }
@@ -130,6 +148,7 @@ export class Service {
     if (old && old !== session.id) this.sessions.delete(old);
     this.sessions.set(session.id, session, life);
     this.players.set(session.playerId, session.id, life);
+    this.rechecks.delete(session.playerId);
     return {
       token: sign(
         { sub: session.playerId, sid: session.id },
@@ -159,6 +178,7 @@ export class Service {
     this.ids.set(userId, account.id, queueLife);
     if (this.suspended.get(account.id) || this.suspended.get(deviceId)) throw new Refused(403, 'suspended');
     await this.playfab.write(account.id, { dl_device: deviceId });
+    this.history.count('login');
     const session = { id: randomUUID(), playerId: account.id, userId, deviceId, key };
     return { ...this.#open(session, sessionLife), playfab: account };
   }
@@ -262,16 +282,50 @@ export class Service {
     this.log({ event: 'player_report', playerId, kind, from: session.playerId, count, counted });
     if (!counted) return { ok: true };
 
-    this.history.add('report', playerId, `${kind} from ${session.playerId}`);
+    this.#saveClip(playerId, kind, session.playerId, body.points);
+    this.#record('report', playerId, `${kind} from ${session.playerId}`);
     const limit = this.config.reportsToKick;
-    if (limit && count >= limit) this.#suspend(playerId);
+    if (limit && count >= limit) this.#suspend(playerId, 'reported by roommates');
     return { ok: true };
   }
 
-  #suspend(playerId) {
+  #saveClip(playerId, kind, from, points) {
+    const valid = Array.isArray(points) && points.length >= 8 && points.length <= 400;
+    if (!valid || points.length % 4 || !points.every(Number.isFinite)) return;
+    const clips = this.clips.get(playerId) ?? [];
+    clips.unshift({ time: this.clock(), kind, from, points });
+    this.clips.set(playerId, clips.slice(0, 5), clipLife);
+  }
+
+  showClips(body) {
+    return { clips: this.clips.get(need(body.playerId, 'playerId', 32)) ?? [] };
+  }
+
+  kick(body) {
+    const playerId = need(body.playerId, 'playerId', 32);
+    this.#suspend(playerId, 'kicked by staff');
+    return { kicked: true };
+  }
+
+  recheck(body) {
+    const playerId = need(body.playerId, 'playerId', 32);
+    const id = this.players.get(playerId);
+    const session = this.sessions.get(id);
+    if (!session || session.dev) return { online: false };
+    this.sessions.set(id, session, recheckLife);
+    this.players.set(playerId, id, recheckLife);
+    this.rechecks.set(playerId, true, recheckLife);
+    return { online: true };
+  }
+
+  roommates(session, body) {
+    return { ...this.dead(body.ids), recheck: Boolean(this.rechecks.get(session.playerId)) };
+  }
+
+  #suspend(playerId, reason) {
     const session = this.sessions.get(this.players.get(playerId));
     this.log({ event: 'player_suspended', playerId });
-    this.history.add('suspended', playerId, 'reported by roommates');
+    this.#record('suspended', playerId, reason);
     this.suspended.set(playerId, true, suspendLife);
     if (session?.deviceId) this.suspended.set(session.deviceId, true, suspendLife);
     this.reports.delete(playerId);
@@ -315,6 +369,7 @@ export class Service {
     await this.playfab.ban(playerId, hours, reason);
     this.#close(playerId);
     this.queue.delete(playerId);
+    this.history.count('banned');
     if (!body.device) return { banned: true };
 
     const deviceId = await this.playfab.read(playerId, 'dl_device');
@@ -348,9 +403,10 @@ export class Service {
     const players = this.history.review().map((player) => ({
       ...player,
       online: Boolean(this.players.get(player.playerId)),
+      clips: this.clips.get(player.playerId)?.length ?? 0,
       queued: queued.has(player.playerId),
     }));
-    return { players, queued: queued.size };
+    return { players, queued: queued.size, online: this.players.entries().length, counts: this.history.counts() };
   }
 
   async unban(body) {

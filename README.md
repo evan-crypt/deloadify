@@ -7,6 +7,7 @@ Anti-cheat for Unity games on Meta Quest. It checks the headset while your loadi
 - [Setup](#setup)
 - [Using it in your game](#using-it-in-your-game)
 - [Banning players](#banning-players)
+- [The dashboard](#the-dashboard)
 - [Before you release](#before-you-release)
 - [Fixing problems](#fixing-problems)
 - [Reference](#reference)
@@ -39,6 +40,8 @@ A modded game can skip the loading screen, but it still has no PlayFab login and
 | Frida, Xposed, Zygisk and common Quest mod loaders | Scanned in the game, judged by your server |
 | Game code changed in memory | Scanned in the game, judged by your server |
 | Injected code or libraries loaded from writable folders | Scanned in the game, judged by your server |
+| New cheats you add as live rules, without a game update | Scanned in the game, judged by your server |
+| Changed, missing or extra OBB files | Random parts are hashed in the game and compared on your server |
 | Attached debugger | Scanned in the game, judged by your server |
 | Speed, teleport, long arms, fly and noclip | Watched by other players' games, counted by your server |
 | RPCs from the wrong player, too far away or too often | Refused by other players' games through `RpcGuard` |
@@ -54,6 +57,7 @@ No anti-cheat makes a game impossible to mod. These gaps remain:
 - A new exploit that Meta can't detect yet can pass attestation.
 - `MotionGuard` and `RpcGuard` catch obvious cheats. They don't know your rules for hits, tags or scores, so your own code still has to check those.
 - A cheater who controls the genuine game while it runs can still use its signing key on that same headset.
+- Someone who keeps an untouched copy of an OBB file can hash that copy instead. The file check catches simple edits, not experts.
 - Changes to game data, such as an edited health value, are not detected. Only changed code is.
 - Photon keeps a player connected until they leave. `RoomGuard` hides players whose checks stopped and moves everyone else to a new private room, but it can't force a modified game to disconnect.
 - A PlayFab login lasts up to 24 hours, even after a kick. The lockdown leaves it almost nothing but reads. It doesn't cover PlayFab's newer entity APIs, such as Economy V2 and objects, so restrict those in PlayFab's entity policies if you use them.
@@ -381,7 +385,7 @@ Add `--later` to queue a ban instead. Cheaters then can't tell which cheat got t
 npm run ban -- --wave
 ```
 
-You can do the same in a browser at `https://YOUR-DOMAIN/admin`. Enter your `ADMIN_KEY` to see players with failed checks or reports in the last 30 days, highest score first. The score only sorts the list and never bans anyone. Names starting with `meta-` never got past the first check, so they have no account to ban.
+The [dashboard](#the-dashboard) can do all of this too.
 
 Undo a ban:
 
@@ -394,6 +398,48 @@ npm run ban -- PLAYER_ID --undo --ban-id BAN_ID
 For longer headset bans, request **Device Ban** in Meta's Data Use Checkup. Once it is approved, the same command also bans the headset with Meta and prints a `banId`. Save it, because you need it to undo that ban. Otherwise leave out `--ban-id`.
 
 Failed checks never ban anyone automatically. The player is only refused, so a false alarm can't cost someone their account.
+
+## The dashboard
+
+Open `https://YOUR-DOMAIN/admin` and enter your `ADMIN_KEY`.
+
+- **Players to review** lists everyone with failed checks or reports in the last 30 days, highest score first. The score only sorts the list and never bans anyone. Names starting with `meta-` never got past their first check, so they have no account to ban.
+- **Show clips** replays the last few seconds of movement before a `MotionGuard` report, from above and from the side. Clips come from another player's game, so treat them as a witness, not proof.
+- **Recheck now** gives a player three minutes to pass a new full check.
+- **Kick** suspends the player and headset for 30 minutes. The player's game notices within about a minute.
+- **Last 14 days** counts logins, failed checks, reports and bans.
+
+### Live scan rules
+
+When a new cheat appears, add part of its file or thread name under **Live scan rules**, for example `libcheatmenu`. Players pick it up at their next full check, with no game update.
+
+Start every rule on `watch`. It then only shows who matched. Look at the results for a day, because a word that is too short can match normal system files. Then save the same rule again on `block`. `block` only refuses players when `SCAN_MODE` is `block` too.
+
+### Team
+
+Don't share `ADMIN_KEY`. Create a key for each person under **Team** instead. It is shown once.
+
+| Role | Can do |
+| --- | --- |
+| `viewer` | See players, counts and clips |
+| `moderator` | Also recheck, kick, ban and unban |
+| `owner` | Also change rules, team and protected files, and see what staff did |
+
+### Protected files
+
+Meta checks the APK, but large games also ship `.obb` files. After each release build, send their fingerprints to your server from the `server` folder:
+
+```bash
+npm run files -- 1.4.0 main.1.com.studio.game.obb
+```
+
+Use the exact version name from Unity and the exact file name on the headset. List every `.obb` file of that version in one command. Versions without fingerprints skip this check, and so do games without `.obb` files.
+
+### Alerts
+
+To get failed checks, reports and suspensions in Discord, create a webhook in the settings of a private channel and put its address in the Railway variable `ALERT_URL`. The same player and problem is only sent once every 10 minutes.
+
+Rules, team keys and fingerprints need the volume from step 6. Without it they are lost at every restart.
 
 ## Before you release
 
@@ -434,6 +480,9 @@ Players see a short message. The real reason is in the Railway logs, on a line w
 | `Editor login refused` | `DEV_KEY` in **Deloadify > Setup** doesn't match Railway. |
 | `Could not verify your Meta account` | Check the App ID in Unity, and that the account owns the app or is invited to its channel. |
 | `Set PublishUserId = true` | Add it to the `RoomOptions` where the room is created. |
+| `rule:` | A live rule on `block` matched. If it is wrong, remove it in the dashboard. |
+| `files:` | An OBB file doesn't match its fingerprint. Run `npm run files` again if you rebuilt that version. |
+| `report is incomplete` | The build and server are from different versions. |
 | `webhook X-Key does not match` | Fix `CustomHttpHeaders` in the Photon webhook. |
 | `player_report` with `"counted":false` | The reporter's room is unknown. Check the webhooks in step 8. |
 | `request is not signed by this headset` | The build and server are from different versions, or someone copied a JWT. |
@@ -470,6 +519,7 @@ Meta allows 100 attestations an hour and 200 a day per headset. Normal play uses
 | `ALLOW_SIDELOAD` | No | `true` accepts builds you install by hand |
 | `SCAN_MODE` | No | `watch` only logs scan problems. `block`, the default, refuses them. |
 | `REPORTS_TO_KICK` | No | Different headsets needed to suspend a player. Empty or `0` never suspends. |
+| `ALERT_URL` | No | Discord webhook address for alerts |
 | `DATA_DIR` | No | Folder for saved history. Railway volumes are found by themselves. |
 | `MIN_VERSION` | No | Refuses older game versions, for example `1.4.0` |
 
@@ -478,7 +528,7 @@ Meta allows 100 attestations an hour and 200 a day per headset. Normal play uses
 ```
 Dockerfile          Railway build
 server/src          Login, attestation, JWT, Photon and PlayFab
-server/scripts      Setup, PlayFab lockdown and bans
+server/scripts      Setup, PlayFab lockdown, file fingerprints and bans
 server/playfab-allow.json  PlayFab calls the game may make
 server/test         Server tests
 Unity/Deloadify     Drag this into Assets

@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { readConfig, readRewards } from '../src/config.js';
 import { sign, verify } from '../src/jwt.js';
-import { clean, env, start, stopAll } from './helpers.js';
+import { clean, env, listen, start, stopAll } from './helpers.js';
 
 const hour = 3_600_000;
 const admin = { 'x-admin-key': env.ADMIN_KEY };
@@ -223,10 +226,10 @@ test('players without rechecks are listed as dead after the start grace', async 
   const app = await start();
   const ids = { ids: ['PF-meta-42', 'PF-meta-7'] };
   let { token } = (await app.login()).body;
-  assert.deepEqual((await app.post('/v1/players', ids, app.bearer(token))).body, { dead: [] });
+  assert.deepEqual((await app.post('/v1/players', ids, app.bearer(token))).body, { dead: [], recheck: false });
   app.state.now += 16 * 60_000;
   ({ token } = (await app.login()).body);
-  assert.deepEqual((await app.post('/v1/players', ids, app.bearer(token))).body, { dead: ['PF-meta-7'] });
+  assert.deepEqual((await app.post('/v1/players', ids, app.bearer(token))).body, { dead: ['PF-meta-7'], recheck: false });
 });
 
 test('rewards pay once per period, even in parallel', async () => {
@@ -418,4 +421,119 @@ test('the review page loads without showing data', async () => {
   assert.equal(page.status, 200);
   assert.match(page.headers.get('content-security-policy'), /default-src 'self'/);
   assert.equal((await app.post('/v1/admin/review')).status, 403);
+});
+
+test('live rules watch first and block when told to', async () => {
+  const app = await start();
+  const setRule = (mode, rule = 'libcheatmenu') => app.post('/v1/admin/rule', { rule, mode }, admin);
+  assert.equal((await setRule('watch', 'a|b\nc')).status, 400);
+  await setRule('watch');
+  assert.equal((await app.post('/v1/challenge')).body.rules, 'libcheatmenu');
+  const report = { ...clean, rules: ['libcheatmenu'] };
+  assert.equal((await app.login({ report })).status, 200);
+  const { players } = (await app.post('/v1/admin/review', {}, admin)).body;
+  assert.match(players[0].events[0].reason, /libcheatmenu/);
+  await setRule('block');
+  assert.equal((await app.login({ report })).status, 403);
+  await setRule('off');
+  assert.equal((await app.login({ report })).status, 200);
+});
+
+test('changed, missing and extra game files are refused', async () => {
+  const app = await start();
+  const folder = mkdtempSync(join(tmpdir(), 'deloadify-'));
+  const chunk = 1_048_576;
+  const data = randomBytes(chunk * 2 + 500);
+  const path = join(folder, 'main.1.obb');
+  writeFileSync(path, data);
+  const script = new URL('../scripts/files.js', import.meta.url).pathname;
+  const options = { env: { ...process.env, SERVER_URL: app.url, ADMIN_KEY: env.ADMIN_KEY } };
+  await run('node', [script, '1.2.0', path], options);
+  rmSync(folder, { recursive: true });
+
+  const check = (content, name = 'main.1.obb') => ({ seeds }) => {
+    const hashes = seeds.map((seed) => {
+      const at = (seed % Math.ceil(content.length / chunk)) * chunk;
+      return createHash('sha256').update(content.subarray(at, at + chunk)).digest('base64');
+    });
+    return { files: [{ name, size: content.length, hashes }] };
+  };
+  assert.equal((await app.login({ answer: check(data) })).status, 200);
+  assert.equal((await app.login()).status, 403);
+  assert.equal((await app.login({ answer: check(randomBytes(data.length)) })).status, 403);
+  const extra = (asked) => ({ files: [...check(data)(asked).files, ...check(data, 'x.obb')(asked).files] });
+  assert.equal((await app.login({ answer: extra })).status, 403);
+  const other = (claims) => (claims.app_state.version = '1.3.0');
+  assert.equal((await app.login({ edit: other, device: 'device-2' })).status, 200);
+});
+
+test('staff keys only allow what their role allows', async () => {
+  const app = await start();
+  await app.login();
+  const add = async (name, role) =>
+    ({ 'x-admin-key': (await app.post('/v1/admin/person', { name, role }, admin)).body.key });
+  const [viewer, moderator] = [await add('vic', 'viewer'), await add('mo', 'moderator')];
+  const ask = async (path, key, body = { playerId: 'PF-meta-42' }) =>
+    (await app.post(`/v1/admin/${path}`, body, key)).status;
+  assert.equal(await ask('review', viewer), 200);
+  assert.equal(await ask('kick', viewer), 403);
+  assert.equal(await ask('kick', moderator), 200);
+  assert.equal((await app.login()).body.error, 'suspended');
+  for (const path of ['rule', 'person', 'files', 'settings']) assert.equal(await ask(path, moderator), 403);
+  const { actions, people } = (await app.post('/v1/admin/settings', {}, admin)).body;
+  assert.ok(actions.some((item) => item.name === 'mo' && item.action === 'kick'));
+  assert.deepEqual(Object.keys(people[0]).sort(), ['name', 'role']);
+  await app.post('/v1/admin/person', { name: 'mo', role: 'off' }, admin);
+  assert.equal(await ask('review', moderator), 403);
+});
+
+test('a forced recheck must be answered within three minutes', async () => {
+  const app = await start();
+  let { token } = (await app.login()).body;
+  const ask = async () => (await app.post('/v1/players', { ids: [] }, app.bearer(token))).body.recheck;
+  assert.equal(await ask(), false);
+  await app.post('/v1/admin/recheck', { playerId: 'PF-meta-42' }, admin);
+  assert.equal(await ask(), true);
+  ({ token } = (await app.post('/v1/beat', await app.proof(), app.bearer(token))).body);
+  assert.equal(await ask(), false);
+  await app.post('/v1/admin/recheck', { playerId: 'PF-meta-42' }, admin);
+  app.state.now += 181_000;
+  assert.equal((await app.post('/v1/ticket', {}, app.bearer(token))).status, 401);
+});
+
+test('reports keep a valid movement clip', async () => {
+  const app = await start();
+  const tokens = [];
+  for (const id of ['1', '2', '3']) {
+    tokens.push((await app.login({ userId: id, device: `device-${id}` })).body.token);
+    await app.hook('join', `PF-meta-${id}`);
+  }
+  const report = (token, points) =>
+    app.post('/v1/report', { playerId: 'PF-meta-1', kind: 'speed', points }, app.bearer(token));
+  await report(tokens[1], [0, 0, 0, 0, 9, 0, 0, 0.1]);
+  await report(tokens[2], [0, 0, 'x', 0, 9, 0, 0, 0.1]);
+  const { clips } = (await app.post('/v1/admin/clips', { playerId: 'PF-meta-1' }, admin)).body;
+  assert.equal(clips.length, 1);
+  assert.equal(clips[0].from, 'PF-meta-2');
+});
+
+test('alerts are grouped and cannot break out of their block', async () => {
+  const got = [];
+  const url = await listen(
+    createServer(async (request, response) => {
+      let text = '';
+      for await (const part of request) text += part;
+      got.push(JSON.parse(text));
+      response.writeHead(204).end();
+    }),
+  );
+  const app = await start({ alertTo: url });
+  const report = { ...clean, hooks: ['```@everyone'] };
+  await app.login({ report });
+  await app.login({ report });
+  for (let i = 0; i < 100 && !got.length; i += 1) await sleep(10);
+  assert.equal(got.length, 1);
+  assert.match(got[0].content, /scan: meta-42/);
+  assert.equal(got[0].content.split('```').length, 3);
+  assert.deepEqual(got[0].allowed_mentions, { parse: [] });
 });

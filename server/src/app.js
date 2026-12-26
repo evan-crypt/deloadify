@@ -2,14 +2,17 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { Refused, badRequest } from './errors.js';
+import { canUse } from './staff.js';
 import { Limiter } from './store.js';
 
 const maxBody = 65_536;
+const maxFiles = 8_388_608;
 const hooks = ['before', 'create', 'join', 'leave', 'close'];
 
 const load = (name, type) => ({ type, text: readFileSync(new URL(`admin/${name}`, import.meta.url)) });
 const pages = {
   '/admin': load('index.html', 'text/html; charset=utf-8'),
+  '/admin/view.js': load('view.js', 'text/javascript; charset=utf-8'),
   '/admin/page.js': load('page.js', 'text/javascript; charset=utf-8'),
   '/admin/page.css': load('page.css', 'text/css; charset=utf-8'),
 };
@@ -20,12 +23,14 @@ function same(given, expected) {
   return timingSafeEqual(digest(given), digest(expected));
 }
 
-async function readBody(request) {
+const hide = ({ files, ...rest }) => (files ? { ...rest, files: Object.keys(files) } : rest);
+
+async function readBody(request, limit = maxBody) {
   const chunks = [];
   let size = 0;
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > maxBody) throw new Refused(413, 'too_large');
+    if (size > limit) throw new Refused(413, 'too_large');
     chunks.push(chunk);
   }
   const text = Buffer.concat(chunks).toString('utf8');
@@ -50,9 +55,17 @@ export function createApp(service, config, log = service.log) {
     const call = { path, text, id: headers['x-call'], sign: headers['x-sign'] };
     return service.auth(scheme === 'Bearer' ? token : '', call);
   };
-  const admin = (job) => (call) => {
-    if (!same(call.request.headers['x-admin-key'], config.adminKey)) throw new Refused(403, 'forbidden');
-    return job(call.body);
+  const findStaff = ({ headers }) => {
+    const key = headers['x-admin-key'];
+    return same(key, config.adminKey) ? { name: 'owner', role: 'owner' } : service.staff.find(key);
+  };
+  const staff = (role, job) => async (call) => {
+    const person = findStaff(call.request);
+    if (!person || !canUse(person.role, role)) throw new Refused(403, 'forbidden');
+    const reply = await job(call.body, person);
+    const action = call.path.slice('/v1/admin/'.length);
+    if (role !== 'viewer' && action !== 'settings') service.history.act(person.name, action, hide(call.body));
+    return reply;
   };
 
   const routes = {
@@ -64,17 +77,21 @@ export function createApp(service, config, log = service.log) {
     },
     '/v1/beat': (call) => service.beat(player(call), call.body),
     '/v1/ticket': (call) => service.ticket(player(call)),
-    '/v1/players': (call) => {
-      player(call);
-      return service.dead(call.body.ids);
-    },
+    '/v1/players': (call) => service.roommates(player(call), call.body),
     '/v1/move': (call) => service.move(player(call), call.body),
     '/v1/report': (call) => service.report(player(call), call.body),
     '/v1/claim': (call) => service.claim(player(call), call.body.id),
-    '/v1/admin/ban': admin((body) => service.ban(body)),
-    '/v1/admin/unban': admin((body) => service.unban(body)),
-    '/v1/admin/wave': admin(() => service.wave()),
-    '/v1/admin/review': admin(() => service.review()),
+    '/v1/admin/ban': staff('moderator', (body) => service.ban(body)),
+    '/v1/admin/unban': staff('moderator', (body) => service.unban(body)),
+    '/v1/admin/wave': staff('moderator', () => service.wave()),
+    '/v1/admin/kick': staff('moderator', (body) => service.kick(body)),
+    '/v1/admin/recheck': staff('moderator', (body) => service.recheck(body)),
+    '/v1/admin/review': staff('viewer', (_, { role }) => ({ role, ...service.review() })),
+    '/v1/admin/clips': staff('viewer', (body) => service.showClips(body)),
+    '/v1/admin/rule': staff('owner', (body) => service.staff.setRule(body)),
+    '/v1/admin/person': staff('owner', (body) => service.staff.setPerson(body)),
+    '/v1/admin/files': staff('owner', (body) => service.staff.setFiles(body)),
+    '/v1/admin/settings': staff('owner', () => service.staff.show()),
   };
 
   async function hook(request, name) {
@@ -112,7 +129,8 @@ export function createApp(service, config, log = service.log) {
     const route = request.method === 'POST' && Object.hasOwn(routes, path) && routes[path];
     if (!route) throw new Refused(404, 'not_found');
     if (!limiter.allow(getIp(request))) throw new Refused(429, 'busy');
-    return route({ request, path, ...(await readBody(request)) });
+    const big = path === '/v1/admin/files' && findStaff(request)?.role === 'owner';
+    return route({ request, path, ...(await readBody(request, big ? maxFiles : maxBody)) });
   }
 
   const timer = setInterval(() => {

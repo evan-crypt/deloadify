@@ -9,6 +9,7 @@
     "setup": "node scripts/setup.js",
     "lockdown": "node --env-file-if-exists=.env scripts/lockdown.js",
     "ban": "node --env-file-if-exists=.env scripts/ban.js",
+    "files": "node --env-file-if-exists=.env scripts/files.js",
     "test": "node --test"
   }
 }

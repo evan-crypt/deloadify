@@ -1,3 +1,4 @@
+import { Alerts } from './alerts.js';
 import { createApp } from './app.js';
 import { readConfig, readRewards } from './config.js';
 import { History } from './history.js';
@@ -21,6 +22,7 @@ const service = new Service({
   config,
   rewards,
   history,
+  alerts: new Alerts(config.alertUrl),
   meta: new Meta(config),
   playfab: new PlayFab(config),
   log: (line) => console.log(JSON.stringify(line)),

@@ -17,16 +17,36 @@ function isOlder(version, minimum) {
   return false;
 }
 
+const chunk = 1_048_576;
 const findings = ['root', 'hooks', 'libs', 'exec', 'patched'];
 
-export function readReport(text, drill) {
+export function checkFiles(files, expected, seeds) {
+  const problems = [];
+  for (const [name, { size, hashes }] of Object.entries(expected)) {
+    const file = files.find((item) => item?.name === name);
+    if (!file) problems.push(`files: ${name} is missing`);
+    else if (
+      file.size !== size ||
+      !Array.isArray(file.hashes) ||
+      !seeds.every((seed, i) => file.hashes[i] === hashes[seed % Math.ceil(size / chunk)])
+    ) {
+      problems.push(`files: ${name} was changed`);
+    }
+  }
+  for (const file of files) {
+    if (!Object.hasOwn(expected, file?.name)) problems.push(`files: ${String(file?.name).slice(0, 80)} is extra`);
+  }
+  return problems;
+}
+
+export function readReport(text, { drill, seeds, rules }, expected) {
   let report;
   try {
     report = JSON.parse(text);
   } catch {
     return ['report is not JSON'];
   }
-  if (report?.v !== 2 || ![...findings, 'drill'].every((name) => Array.isArray(report[name]))) {
+  if (report?.v !== 3 || ![...findings, 'drill', 'rules', 'files'].every((name) => Array.isArray(report[name]))) {
     return ['report is incomplete'];
   }
   const problems = [];
@@ -41,7 +61,16 @@ export function readReport(text, drill) {
       problems.push(`${name}: ${report[name].slice(0, 5).map(String).join(', ')}`);
     }
   }
+  for (const [rule, mode] of Object.entries(rules)) {
+    if (mode === 'block' && report.rules.includes(rule)) problems.push(`rule: ${rule}`);
+  }
+  if (expected) problems.push(...checkFiles(report.files, expected, seeds));
   return problems;
+}
+
+export function readHits(text, rules) {
+  const hits = JSON.parse(text)?.rules;
+  return Object.keys(rules).filter((rule) => rules[rule] === 'watch' && hits?.includes?.(rule));
 }
 
 export function checkClaims(claims, nonce, config, now = Date.now()) {
@@ -73,5 +102,5 @@ export function checkClaims(claims, nonce, config, now = Date.now()) {
   if (config.minVersion && isOlder(app.version, config.minVersion)) {
     throw new Refused(403, 'outdated', `version ${app.version}`);
   }
-  return device.unique_id;
+  return { deviceId: device.unique_id, version: String(app.version) };
 }

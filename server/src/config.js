@@ -66,6 +66,9 @@ export function readConfig(env) {
   if (value('REPORTS_TO_KICK') && !/^\d+$/.test(value('REPORTS_TO_KICK'))) {
     problems.push('REPORTS_TO_KICK must be a whole number');
   }
+  if (value('ALERT_URL') && !/^https:\/\//.test(value('ALERT_URL'))) {
+    problems.push('ALERT_URL must start with https://');
+  }
   if (problems.length) {
     throw new Error(`Fix these variables:\n  - ${problems.join('\n  - ')}`);
   }
@@ -86,6 +89,7 @@ export function readConfig(env) {
     photonKey: value('PHOTON_KEY'),
     adminKey: value('ADMIN_KEY'),
     devKey: value('DEV_KEY'),
+    alertUrl: value('ALERT_URL'),
     dataDir: value('DATA_DIR') || value('RAILWAY_VOLUME_MOUNT_PATH'),
     trustProxy: Boolean(env.RAILWAY_ENVIRONMENT_ID) || value('TRUST_PROXY') === 'true',
   };

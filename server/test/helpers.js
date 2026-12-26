@@ -1,5 +1,6 @@
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { createServer } from 'node:http';
+import { Alerts } from '../src/alerts.js';
 import { createApp } from '../src/app.js';
 import { bind } from '../src/checks.js';
 import { readConfig } from '../src/config.js';
@@ -22,7 +23,7 @@ export const env = {
   DEV_KEY: 'd'.repeat(64),
 };
 export const clean = {
-  v: 2,
+  v: 3,
   scanned: true,
   traced: false,
   root: [],
@@ -31,6 +32,8 @@ export const clean = {
   exec: [],
   patched: [],
   drill: ['map', 'thread'],
+  rules: [],
+  files: [],
 };
 
 const makeKey = () => generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
@@ -38,7 +41,7 @@ const showKey = ({ publicKey }) => publicKey.export({ format: 'der', type: 'spki
 
 const servers = [];
 
-async function listen(server) {
+export async function listen(server) {
   await new Promise((done) => server.listen(0, '127.0.0.1', done));
   servers.push(server);
   return `http://127.0.0.1:${server.address().port}`;
@@ -149,6 +152,7 @@ export async function start(extra = {}) {
   const service = new Service({
     config,
     meta: new Meta(config, metaUrl),
+    alerts: new Alerts(extra.alertTo, 10),
     playfab: new PlayFab(config, state.playfabUrl),
     rewards: { daily: { currency: 'CO', amount: 100, hours: 24 } },
     history: new History(config.dataDir, () => state.now),
@@ -176,10 +180,11 @@ export async function start(extra = {}) {
     return { status: response.status, body: await response.json() };
   }
 
-  async function proof({ report = clean, userId = '42', device = 'device-1', edit = () => {} } = {}) {
+  async function proof({ report = clean, userId = '42', device = 'device-1', edit = () => {}, answer = () => ({}) } = {}) {
     const key = showKey(pair);
-    const { nonce, drill } = (await post('/v1/challenge')).body;
-    const text = typeof report === 'string' ? report : JSON.stringify({ code: drill, ...report });
+    const asked = (await post('/v1/challenge')).body;
+    const { nonce, drill } = asked;
+    const text = typeof report === 'string' ? report : JSON.stringify({ code: drill, ...report, ...answer(asked) });
     const seconds = Math.floor(state.now / 1000);
     const claims = {
       request_details: { nonce: bind(nonce, userId, text, key), timestamp: seconds, exp: seconds + 86400 },

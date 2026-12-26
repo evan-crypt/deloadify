@@ -3,21 +3,59 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Deloadify review</title>
+    <title>Deloadify</title>
     <link rel="stylesheet" href="/admin/page.css" />
-    <script src="/admin/page.js" defer></script>
+    <script type="module" src="/admin/page.js"></script>
   </head>
   <body>
     <main>
-      <h1>Review players</h1>
+      <h1>Deloadify</h1>
       <form id="open">
-        <label for="key">ADMIN_KEY</label>
+        <label for="key">Your key</label>
         <input id="key" type="password" autocomplete="off" required />
-        <button>Load players</button>
+        <button>Load</button>
       </form>
       <p id="status" role="status"></p>
-      <button id="wave" class="danger" hidden></button>
-      <section id="players"></section>
+      <div id="board" hidden>
+        <p id="online"></p>
+        <details>
+          <summary>Last 14 days</summary>
+          <div class="scroll"><table id="counts"></table></div>
+        </details>
+        <section id="settings" hidden>
+          <details>
+            <summary>Live scan rules</summary>
+            <p>Text to look for in loaded files and thread names. A rule starting with / also checks if that file exists. New rules reach players at their next full check. Use watch first, because a bad rule on block can lock everyone out.</p>
+            <form id="rule">
+              <input name="rule" aria-label="Rule" placeholder="libcheatmenu" required />
+              <select name="mode" aria-label="Mode"><option>watch</option><option>block</option></select>
+              <button>Save rule</button>
+            </form>
+            <ul id="rules"></ul>
+          </details>
+          <details>
+            <summary>Team</summary>
+            <form id="person">
+              <input name="name" aria-label="Name" placeholder="sam" required />
+              <select name="role" aria-label="Role"><option>viewer</option><option>moderator</option><option>owner</option></select>
+              <button>Create key</button>
+            </form>
+            <p id="new-key"></p>
+            <ul id="people"></ul>
+          </details>
+          <details>
+            <summary>Protected files</summary>
+            <ul id="files"></ul>
+          </details>
+          <details>
+            <summary>Staff actions</summary>
+            <ul id="actions"></ul>
+          </details>
+        </section>
+        <h2>Players to review</h2>
+        <button id="wave" class="danger" hidden></button>
+        <section id="players"></section>
+      </div>
     </main>
   </body>
 </html>
