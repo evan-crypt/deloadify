@@ -17,7 +17,7 @@ export class ExpiringMap {
     const item = this.#items.get(key);
     if (!item) return undefined;
     if (item.until <= this.clock()) {
-      this.#items.delete(key);
+      this.delete(key);
       return undefined;
     }
     return item.value;
@@ -25,12 +25,17 @@ export class ExpiringMap {
 
   take(key) {
     const value = this.get(key);
-    this.#items.delete(key);
+    this.delete(key);
     return value;
   }
 
   delete(key) {
     this.#items.delete(key);
+  }
+
+  entries() {
+    this.sweep();
+    return [...this.#items].map(([key, { value }]) => [key, value]);
   }
 
   sweep() {

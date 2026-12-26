@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { promisify } from 'node:util';
 import { readConfig, readRewards } from '../src/config.js';
@@ -188,6 +191,15 @@ test('reports from enough different headsets suspend a player', async () => {
   const [cheater, first, second] = [await join('1'), await join('2'), await join('3')];
   const report = (token) =>
     app.post('/v1/report', { playerId: 'PF-meta-1', kind: 'speed' }, app.bearer(token));
+  await report(first);
+  await report(second);
+  await app.hook('join', 'PF-meta-1', 'other');
+  await app.hook('join', 'PF-meta-2');
+  await app.hook('join', 'PF-meta-3');
+  await report(first);
+  await report(second);
+  assert.equal((await app.post('/v1/ticket', {}, app.bearer(cheater))).status, 200);
+  await app.hook('join', 'PF-meta-1');
   await report(cheater);
   await report(first);
   await report(first);
@@ -195,6 +207,7 @@ test('reports from enough different headsets suspend a player', async () => {
   await report(second);
   assert.equal((await app.post('/v1/ticket', {}, app.bearer(cheater))).status, 401);
   assert.equal((await app.login({ userId: '1', device: 'device-1' })).body.error, 'suspended');
+  assert.equal((await app.login({ userId: '9', device: 'device-1' })).body.error, 'suspended');
   app.state.now += 31 * 60_000;
   assert.equal((await app.login({ userId: '1', device: 'device-1' })).status, 200);
 });
@@ -291,8 +304,118 @@ test('lockdown blocks client APIs and keeps old rules', async () => {
   app.state.policy = [old];
   const script = new URL('../scripts/lockdown.js', import.meta.url).pathname;
   const options = { env: { ...process.env, ...env, PLAYFAB_URL: app.state.playfabUrl } };
-  assert.match((await run('node', [script], options)).stdout, /24 added now/);
-  assert.match((await run('node', [script], options)).stdout, /0 added now/);
+  assert.match((await run('node', [script], options)).stdout, /160 blocked now/);
+  assert.match((await run('node', [script], options)).stdout, /\(0 blocked now, 0 reopened/);
   assert.deepEqual(app.state.policy[0], old);
-  assert.equal(app.state.policy.length, 25);
+  assert.equal(app.state.policy.length, 161);
+  const shut = { ...app.state.policy[1], Resource: 'pfrn:api--/Client/GetTime' };
+  app.state.policy.push(shut);
+  assert.match((await run('node', [script], options)).stdout, /1 reopened/);
+  assert.deepEqual(app.state.policy[0], old);
+  assert.equal(app.state.policy.length, 161);
+});
+
+test('requests need a fresh signature from the same headset', async () => {
+  const app = await start();
+  const { token } = (await app.login()).body;
+  const auth = app.bearer(token);
+  const send = async (headers, body = '{}', path = '/v1/ticket') =>
+    (await fetch(app.url + path, { method: 'POST', headers: { ...auth, ...headers }, body })).status;
+  assert.equal(await send({}), 401);
+  assert.equal(await send({ 'x-call': 'a'.repeat(20), 'x-sign': 'nope' }), 401);
+
+  const thief = await start();
+
+  const signed = await app.sign('/v1/ticket', token);
+  assert.equal(await send(signed, '{"a":1}'), 401);
+  assert.equal(await send(signed, '{}', '/v1/claim'), 401);
+  assert.equal(await send(await thief.sign('/v1/ticket', token)), 401);
+  assert.equal(await send(signed), 200);
+  assert.equal(await send(signed), 401);
+});
+
+test('a swapped or broken key is refused', async () => {
+  const app = await start();
+  const other = await (await start()).proof();
+  assert.equal((await app.post('/v1/login', { ...(await app.proof()), key: other.key })).status, 403);
+  assert.equal((await app.post('/v1/login', { ...(await app.proof()), key: 'abc' })).status, 400);
+  assert.equal((await app.post('/v1/login', { ...(await app.proof()), key: undefined })).status, 400);
+});
+
+test('Photon webhooks need the key and keep dead players out', async () => {
+  const app = await start();
+  await app.login();
+  assert.equal(await app.hook('before', 'PF-meta-42', 'lobby', 'wrong'), 3);
+  assert.equal(await app.hook('before', 'PF-meta-7'), 0);
+  app.state.now += 16 * 60_000;
+  assert.equal(await app.hook('before', 'PF-meta-42'), 1);
+  await app.login();
+  assert.equal(await app.hook('before', 'PF-meta-42'), 0);
+  assert.equal(await app.hook('close', undefined), 0);
+});
+
+test('honest players move to the same secret room', async () => {
+  const app = await start();
+  app.state.now += 16 * 60_000;
+  const join = async (id) => (await app.login({ userId: id, device: `device-${id}` })).body.token;
+  const [first, second] = [await join('1'), await join('2')];
+  const move = async (token, ids) =>
+    (await app.post('/v1/move', { room: 'lobby', ids }, app.bearer(token))).body.room;
+  assert.equal(await move(first, ['PF-meta-2']), '');
+  const room = await move(first, ['PF-meta-9']);
+  assert.match(room, /^[0-9a-f-]{36}$/);
+  assert.equal(await move(second, ['PF-meta-9']), room);
+  await app.hook('join', 'PF-meta-2', 'elsewhere');
+  assert.notEqual(await move(second, ['PF-meta-9']), room);
+});
+
+test('sessions, strikes and history survive a restart', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'deloadify-'));
+  try {
+    const app = await start({ DATA_DIR: folder });
+    await app.login();
+    for (let i = 0; i < 5; i += 1) {
+      await app.login({ report: { ...clean, hooks: ['frida'] }, device: 'device-9', userId: '9' });
+    }
+    app.service.history.close();
+    const next = await start({ DATA_DIR: folder });
+    assert.ok(next.service.players.get('PF-meta-42'));
+    assert.equal((await next.login({ device: 'device-9', userId: '9' })).status, 403);
+    const { players } = (await next.post('/v1/admin/review', {}, admin)).body;
+    assert.equal(players[0].playerId, 'meta-9');
+    assert.equal(players[0].score, 100);
+    next.service.history.close();
+  } finally {
+    rmSync(folder, { recursive: true });
+  }
+});
+
+test('failed scans cannot be blamed on another account', async () => {
+  const app = await start();
+  const dirty = await app.proof({ report: { ...clean, hooks: ['frida'] } });
+  await app.post('/v1/login', { ...dirty, proof: 'bad' });
+  assert.deepEqual((await app.post('/v1/admin/review', {}, admin)).body.players, []);
+});
+
+test('a ban wave bans everyone in the queue', async () => {
+  const app = await start();
+  const { token } = (await app.login()).body;
+  const ban = { playerId: 'PF-meta-42', reason: 'cheating', later: true };
+  assert.deepEqual((await app.post('/v1/admin/ban', ban, admin)).body, { queued: true });
+  assert.equal((await app.post('/v1/ticket', {}, app.bearer(token))).status, 200);
+  assert.equal((await app.post('/v1/admin/wave')).status, 403);
+  assert.deepEqual((await app.post('/v1/admin/wave', {}, admin)).body, {
+    banned: ['PF-meta-42'],
+    failed: [],
+  });
+  assert.equal((await app.login()).body.error, 'banned');
+  assert.deepEqual((await app.post('/v1/admin/wave', {}, admin)).body, { banned: [], failed: [] });
+});
+
+test('the review page loads without showing data', async () => {
+  const app = await start();
+  const page = await fetch(`${app.url}/admin`);
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get('content-security-policy'), /default-src 'self'/);
+  assert.equal((await app.post('/v1/admin/review')).status, 403);
 });

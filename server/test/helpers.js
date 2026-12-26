@@ -1,7 +1,9 @@
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createApp } from '../src/app.js';
 import { bind } from '../src/checks.js';
 import { readConfig } from '../src/config.js';
+import { History } from '../src/history.js';
 import { Meta } from '../src/meta.js';
 import { PlayFab } from '../src/playfab.js';
 import { Service } from '../src/service.js';
@@ -30,6 +32,9 @@ export const clean = {
   patched: [],
   drill: ['map', 'thread'],
 };
+
+const makeKey = () => generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const showKey = ({ publicKey }) => publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
 
 const servers = [];
 
@@ -137,6 +142,7 @@ export async function start(extra = {}) {
     policy: [],
     logs: [],
   };
+  const pair = makeKey();
   const config = readConfig({ ...env, ...extra });
   const metaUrl = await listen(fakeMeta(state));
   state.playfabUrl = await listen(fakePlayFab(state));
@@ -145,12 +151,23 @@ export async function start(extra = {}) {
     meta: new Meta(config, metaUrl),
     playfab: new PlayFab(config, state.playfabUrl),
     rewards: { daily: { currency: 'CO', amount: 100, hours: 24 } },
+    history: new History(config.dataDir, () => state.now),
     clock: () => state.now,
     log: (line) => state.logs.push(line),
   });
   const url = await listen(createApp(service, config));
 
+  function signCall(path, token, body = '{}') {
+    const id = randomUUID();
+    const text = Buffer.from([path, id, token, body].join('\n'));
+    return { 'x-call': id, 'x-sign': sign('sha256', text, pair.privateKey).toString('base64') };
+  }
+
   async function post(path, body = {}, headers = {}) {
+    const token = headers.authorization?.split(' ')[1];
+    if (token && !headers['x-sign']) {
+      headers = { ...signCall(path, token, JSON.stringify(body)), ...headers };
+    }
     const response = await fetch(url + path, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...headers },
@@ -160,11 +177,12 @@ export async function start(extra = {}) {
   }
 
   async function proof({ report = clean, userId = '42', device = 'device-1', edit = () => {} } = {}) {
+    const key = showKey(pair);
     const { nonce, drill } = (await post('/v1/challenge')).body;
     const text = typeof report === 'string' ? report : JSON.stringify({ code: drill, ...report });
     const seconds = Math.floor(state.now / 1000);
     const claims = {
-      request_details: { nonce: bind(nonce, userId, text), timestamp: seconds, exp: seconds + 86400 },
+      request_details: { nonce: bind(nonce, userId, text, key), timestamp: seconds, exp: seconds + 86400 },
       app_state: {
         app_integrity_state: 'StoreRecognized',
         package_cert_sha256_digest: [cert],
@@ -175,7 +193,7 @@ export async function start(extra = {}) {
     };
     edit(claims);
     const attestation = Buffer.from(JSON.stringify(claims)).toString('base64url');
-    return { nonce, report: text, attestation, userId, proof: 'good-proof' };
+    return { nonce, report: text, attestation, userId, key, proof: 'good-proof' };
   }
 
   const login = async (options) => post('/v1/login', await proof(options));
@@ -184,5 +202,13 @@ export async function start(extra = {}) {
     const query = new URLSearchParams({ ticket, key });
     return (await fetch(`${url}/v1/photon?${query}`)).json();
   };
-  return { state, url, post, proof, login, bearer, photon };
+  const hook = async (name, playerId, room = 'lobby', key = env.PHOTON_KEY) => {
+    const response = await fetch(`${url}/v1/hook/${name}`, {
+      method: 'POST',
+      headers: { 'x-key': key },
+      body: JSON.stringify({ AppId: 'app', AppVersion: '1', Region: 'eu', GameId: room, UserId: playerId }),
+    });
+    return (await response.json()).ResultCode;
+  };
+  return { state, url, service, sign: signCall, hook, post, proof, login, bearer, photon };
 }

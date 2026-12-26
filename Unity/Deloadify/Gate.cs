@@ -54,6 +54,7 @@ namespace Deloadify
                 case "rejected": return "This headset or game install could not be verified.";
                 case "forbidden": return "Editor login refused. Check DEV_KEY in Deloadify > Setup.";
                 case "no_server": return "Server URL is missing. Open Deloadify > Setup.";
+                case "key":
                 case "platform": return "Could not verify your Meta account. Trying again...";
                 default: return "Could not reach the server. Trying again...";
             }

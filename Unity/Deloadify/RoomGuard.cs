@@ -19,7 +19,10 @@ namespace Deloadify
         }
 
         public float checkSeconds = 60;
+        public bool moveRooms = true;
+        public bool leaveUnsafe = true;
         public PlayerEvent onUntrusted = new PlayerEvent();
+        public UnityEvent onUnsafeRoom = new UnityEvent();
 
         void OnEnable()
         {
@@ -40,38 +43,56 @@ namespace Deloadify
 
         IEnumerator Watch()
         {
-            var wait = new WaitForSecondsRealtime(checkSeconds);
+            var next = 0f;
+            var room = "";
             while (true)
             {
-                yield return wait;
-                if (!PhotonNetwork.InRoom) continue;
+                yield return new WaitForSecondsRealtime(1);
+                if (!PhotonNetwork.InRoom || RoomMove.Active) continue;
                 var others = PhotonNetwork.PlayerListOthers;
                 if (others.Length == 0) continue;
+                if (PhotonNetwork.CurrentRoom.Name == room && Time.realtimeSinceStartup < next) continue;
+                room = PhotonNetwork.CurrentRoom.Name;
+                next = Time.realtimeSinceStartup + checkSeconds;
+                if (others.Any(player => string.IsNullOrEmpty(player.UserId)))
+                {
+                    LeaveUnsafe();
+                    continue;
+                }
 
-                var task = GetDead(others);
+                var task = Check(room, others);
                 yield return new WaitUntil(() => task.IsCompleted);
-                foreach (var player in task.Result) Hide(player);
             }
         }
 
-        static async Task<Player[]> GetDead(Player[] others)
+        void LeaveUnsafe()
         {
-            var hidden = others.Where(player => string.IsNullOrEmpty(player.UserId)).ToArray();
-            if (hidden.Length > 0)
-            {
-                Debug.LogError("Deloadify: set PublishUserId = true in your RoomOptions.");
-                return new Player[0];
-            }
+            Debug.LogError("Deloadify: room has no user IDs. Set PublishUserId = true in your RoomOptions.");
+            onUnsafeRoom.Invoke();
+            if (leaveUnsafe) PhotonNetwork.LeaveRoom(false);
+        }
+
+        async Task Check(string room, Player[] others)
+        {
             try
             {
-                var dead = await Guard.GetDead(others.Select(player => player.UserId).ToArray());
-                return others.Where(player => dead.Contains(player.UserId)).ToArray();
+                var ids = others.Select(player => player.UserId).ToArray();
+                var dead = await Guard.GetDead(ids);
+                if (dead.Length == 0 || !IsIn(room)) return;
+                foreach (var player in others.Where(player => dead.Contains(player.UserId))) Hide(player);
+                if (!moveRooms) return;
+                var next = await Guard.GetMove(room, ids);
+                if (!string.IsNullOrEmpty(next) && IsIn(room)) RoomMove.Go(next);
             }
             catch (Exception error)
             {
                 Debug.LogWarning("Deloadify: player check failed: " + error.Message);
-                return new Player[0];
             }
+        }
+
+        static bool IsIn(string room)
+        {
+            return PhotonNetwork.InRoom && PhotonNetwork.CurrentRoom.Name == room;
         }
 
         void Hide(Player player)

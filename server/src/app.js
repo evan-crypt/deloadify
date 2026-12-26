@@ -1,9 +1,18 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { Refused, badRequest } from './errors.js';
 import { Limiter } from './store.js';
 
 const maxBody = 65_536;
+const hooks = ['before', 'create', 'join', 'leave', 'close'];
+
+const load = (name, type) => ({ type, text: readFileSync(new URL(`admin/${name}`, import.meta.url)) });
+const pages = {
+  '/admin': load('index.html', 'text/html; charset=utf-8'),
+  '/admin/page.js': load('page.js', 'text/javascript; charset=utf-8'),
+  '/admin/page.css': load('page.css', 'text/css; charset=utf-8'),
+};
 
 function same(given, expected) {
   if (typeof given !== 'string' || !expected) return false;
@@ -19,55 +28,62 @@ async function readBody(request) {
     if (size > maxBody) throw new Refused(413, 'too_large');
     chunks.push(chunk);
   }
+  const text = Buffer.concat(chunks).toString('utf8');
   let body;
   try {
-    body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    body = JSON.parse(text || '{}');
   } catch {
     throw badRequest('body is not JSON');
   }
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw badRequest('body is not an object');
   }
-  return body;
+  return { body, text };
 }
 
 export function createApp(service, config, log = service.log) {
   const limiter = new Limiter(60, 60_000, service.clock);
 
-  const player = (request) => {
-    const [scheme, token] = (request.headers.authorization ?? '').split(' ');
-    return service.auth(scheme === 'Bearer' ? token : '');
+  const player = ({ request, path, text }) => {
+    const { headers } = request;
+    const [scheme, token] = (headers.authorization ?? '').split(' ');
+    const call = { path, text, id: headers['x-call'], sign: headers['x-sign'] };
+    return service.auth(scheme === 'Bearer' ? token : '', call);
   };
-  const admin = (request) => {
-    if (!same(request.headers['x-admin-key'], config.adminKey)) throw new Refused(403, 'forbidden');
+  const admin = (job) => (call) => {
+    if (!same(call.request.headers['x-admin-key'], config.adminKey)) throw new Refused(403, 'forbidden');
+    return job(call.body);
   };
 
   const routes = {
-    'POST /v1/challenge': () => service.challenge(),
-    'POST /v1/login': async (request) => service.login(await readBody(request)),
-    'POST /v1/dev-login': async (request) => {
+    '/v1/challenge': () => service.challenge(),
+    '/v1/login': ({ body }) => service.login(body),
+    '/v1/dev-login': ({ request, body }) => {
       if (!same(request.headers['x-dev-key'], config.devKey)) throw new Refused(403, 'forbidden');
-      return service.devLogin(await readBody(request));
+      return service.devLogin(body);
     },
-    'POST /v1/beat': async (request) => service.beat(player(request), await readBody(request)),
-    'POST /v1/ticket': (request) => service.ticket(player(request)),
-    'POST /v1/players': async (request) => {
-      player(request);
-      return service.dead((await readBody(request)).ids);
+    '/v1/beat': (call) => service.beat(player(call), call.body),
+    '/v1/ticket': (call) => service.ticket(player(call)),
+    '/v1/players': (call) => {
+      player(call);
+      return service.dead(call.body.ids);
     },
-    'POST /v1/report': async (request) =>
-      service.report(player(request), await readBody(request)),
-    'POST /v1/claim': async (request) =>
-      service.claim(player(request), (await readBody(request)).id),
-    'POST /v1/admin/ban': async (request) => {
-      admin(request);
-      return service.ban(await readBody(request));
-    },
-    'POST /v1/admin/unban': async (request) => {
-      admin(request);
-      return service.unban(await readBody(request));
-    },
+    '/v1/move': (call) => service.move(player(call), call.body),
+    '/v1/report': (call) => service.report(player(call), call.body),
+    '/v1/claim': (call) => service.claim(player(call), call.body.id),
+    '/v1/admin/ban': admin((body) => service.ban(body)),
+    '/v1/admin/unban': admin((body) => service.unban(body)),
+    '/v1/admin/wave': admin(() => service.wave()),
+    '/v1/admin/review': admin(() => service.review()),
   };
+
+  async function hook(request, name) {
+    if (!same(request.headers['x-key'], config.photonKey)) {
+      log({ event: 'photon_refused', reason: 'webhook X-Key does not match PHOTON_KEY' });
+      return { ResultCode: 3, Message: 'Not configured' };
+    }
+    return service.rooms.hook(name, (await readBody(request)).body);
+  }
 
   function photon(query) {
     if (!same(query.get('key'), config.photonKey)) {
@@ -89,10 +105,14 @@ export function createApp(service, config, log = service.log) {
     if (url.pathname === '/health') return { ok: true };
     if (url.pathname === '/v1/photon') return photon(url.searchParams);
 
-    const route = routes[`${request.method} ${url.pathname}`];
+    const name = url.pathname.match(/^\/v1\/hook\/(\w+)$/)?.[1];
+    if (request.method === 'POST' && hooks.includes(name)) return hook(request, name);
+
+    const path = url.pathname;
+    const route = request.method === 'POST' && Object.hasOwn(routes, path) && routes[path];
     if (!route) throw new Refused(404, 'not_found');
     if (!limiter.allow(getIp(request))) throw new Refused(429, 'busy');
-    return route(request);
+    return route({ request, path, ...(await readBody(request)) });
   }
 
   const timer = setInterval(() => {
@@ -102,6 +122,17 @@ export function createApp(service, config, log = service.log) {
   timer.unref();
 
   return createServer(async (request, response) => {
+    const page = request.method === 'GET' && pages[request.url];
+    if (page) {
+      response.writeHead(200, {
+        'content-type': page.type,
+        'cache-control': 'no-store',
+        'content-security-policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+        'x-content-type-options': 'nosniff',
+      });
+      response.end(page.text);
+      return;
+    }
     let status = 200;
     let reply;
     try {

@@ -17,7 +17,7 @@ Anti-cheat for Unity games on Meta Quest. It checks the headset while your loadi
 2. The game plants the decoy in its own memory and threads, then scans for root, `su`, Magisk, Frida, injected code, changed game code and debuggers. A scan that doesn't find the decoy counts as failed, so returning a fixed "all clear" doesn't work.
 3. Meta's attestation service signs a statement about the headset and the installed game. The random code, the player's ID and the scan report are hashed into that statement, so none of them can be swapped afterwards.
 4. Your server sends the signed statement to Meta to be verified, then judges the report.
-5. If everything passes, the server logs the player into PlayFab and returns a 15-minute JWT.
+5. If everything passes, the server logs the player into PlayFab and returns a 15-minute JWT. The JWT is tied to a key in the headset's Android Keystore, and every request must be signed with it, so a stolen JWT is useless on another device.
 6. To join Photon, the game trades the JWT for a ticket that lasts 60 seconds and works once. Photon asks your server whether the ticket is real.
 7. The whole check runs again at a random time every 6 to 12 minutes. A quick scan runs every 30 to 90 seconds in between and triggers a full check if it finds something new.
 
@@ -40,7 +40,10 @@ A modded game can skip the loading screen, but it still has no PlayFab login and
 | Game code changed in memory | Scanned in the game, judged by your server |
 | Injected code or libraries loaded from writable folders | Scanned in the game, judged by your server |
 | Attached debugger | Scanned in the game, judged by your server |
-| Speed and teleport hacks | Watched by other players' games, counted by your server |
+| Speed, teleport, long arms, fly and noclip | Watched by other players' games, counted by your server |
+| RPCs from the wrong player, too far away or too often | Refused by other players' games through `RpcGuard` |
+| Joining a room after checks stopped | Refused by your server through a Photon webhook |
+| Copied JWT or replayed request | Your server |
 
 ## What it can and can't stop
 
@@ -49,9 +52,11 @@ The checks decided by Meta are the strong ones, because the answer doesn't come 
 No anti-cheat makes a game impossible to mod. These gaps remain:
 
 - A new exploit that Meta can't detect yet can pass attestation.
-- `MotionGuard` catches obvious speed and teleport hacks. It doesn't know your rules for hits, tags or scores, so check those in your own game logic.
+- `MotionGuard` and `RpcGuard` catch obvious cheats. They don't know your rules for hits, tags or scores, so your own code still has to check those.
+- A cheater who controls the genuine game while it runs can still use its signing key on that same headset.
 - Changes to game data, such as an edited health value, are not detected. Only changed code is.
-- Photon keeps a player connected until they leave. `RoomGuard` hides players whose checks stopped, but it can't force a modified game to disconnect.
+- Photon keeps a player connected until they leave. `RoomGuard` hides players whose checks stopped and moves everyone else to a new private room, but it can't force a modified game to disconnect.
+- A PlayFab login lasts up to 24 hours, even after a kick. The lockdown leaves it almost nothing but reads. It doesn't cover PlayFab's newer entity APIs, such as Economy V2 and objects, so restrict those in PlayFab's entity policies if you use them.
 - IL2CPP metadata is not encrypted. That needs a modified Unity runtime for each Unity version, and it only slows down people reading your code.
 
 Update the game often and raise `MIN_VERSION` each time. A bypass is usually made for one build, so every forced update makes people start again.
@@ -66,7 +71,7 @@ You need:
 
 - Unity 2021.3 or newer with Android Build Support
 - A Quest 2, Quest Pro, Quest 3 or Quest 3S
-- [Node.js](https://nodejs.org) 22.9 or newer
+- [Node.js](https://nodejs.org) 22.13 or newer
 - Accounts for [Meta Horizon developers](https://developers.meta.com/horizon/), [PlayFab](https://playfab.com), [Photon](https://dashboard.photonengine.com) and [Railway](https://railway.com)
 - This repository in your own GitHub account, and a copy on your computer
 
@@ -136,7 +141,10 @@ The same settings are saved in `server/.env`, which Git ignores. Don't share it 
 3. Open the service, go to **Variables**, open the **Raw Editor** and paste the block from step 5. Save and deploy the change.
 4. Go to **Settings > Networking > Public Networking** and click **Generate Domain**. If it asks for a port, use the number shown in the deploy log after `listening on port`.
 5. In **Settings**, set the healthcheck path to `/health`.
-6. Keep the service at **one replica** and leave **Serverless** off. Logins are kept in memory, so a second copy wouldn't know about them.
+6. Keep the service at **one replica** and leave **Serverless** off. A second copy wouldn't know about the first one's logins.
+7. Right-click the service and choose **Attach Volume**. Use `/data` as the mount path. Then add the variable `RAILWAY_RUN_UID` with the value `0`, so the server can write to it.
+
+The volume keeps sessions, strikes, suspensions, queued bans and 30 days of history. Without it the server still works, but forgets them at every restart.
 
 Open `https://YOUR-DOMAIN/health` in a browser. It should show:
 
@@ -150,7 +158,7 @@ Last, add your address to `server/.env` for the ban command:
 SERVER_URL=https://YOUR-DOMAIN
 ```
 
-A redeploy or restart clears active sessions. Games log in again by themselves.
+Without a volume, a redeploy or restart clears active sessions. Games log in again by themselves.
 
 ### 7. Lock PlayFab
 
@@ -164,7 +172,9 @@ From the `server` folder run:
 npm run lockdown
 ```
 
-You should see `Done. 24 client APIs are blocked`. The command also blocks the game from changing currency or statistics itself. Your existing PlayFab rules stay, and it is safe to run again.
+You should see `Done. 160 client APIs are blocked and 14 allowed`. The game can read things like inventories, title data and leaderboards, but can't write, buy, trade or run CloudScript by itself. Your own PlayFab rules stay, and it is safe to run again.
+
+If your game needs another API, such as `PurchaseItem`, `ConsumeItem` or `UpdateUserTitleDisplayName`, add its name to `server/playfab-allow.json` and run the command again. Search your project for `PlayFabClientAPI.` to find what it uses. Remember that a cheater can call anything on that list too. Client logins can't be allowed.
 
 ### 8. Connect Photon
 
@@ -184,6 +194,22 @@ You should see `Done. 24 client APIs are blocked`. The command also blocks the g
 7. Save.
 
 Step 6 matters most. With anonymous clients allowed, anyone can join without a check.
+
+Next, find the **Webhooks** section of the same app and create a webhook with these settings:
+
+| Key | Value |
+| --- | --- |
+| `BaseUrl` | `https://YOUR-DOMAIN/v1/hook` |
+| `CustomHttpHeaders` | `{"X-Key": "your PHOTON_KEY"}` |
+| `PathBeforeJoin` | `before` |
+| `PathCreate` | `create` |
+| `PathJoin` | `join` |
+| `PathLeave` | `leave` |
+| `PathClose` | `close` |
+
+Leave `IsPersistent` off. These tell your server who shares a room, so only roommates' reports count. `PathBeforeJoin` lets it refuse players whose checks stopped.
+
+Photon doesn't call `PathCreate` when `JoinOrCreateRoom` makes the room, so reports by or about that room's creator won't count. Use `CreateRoom` and `JoinRoom` where you can.
 
 ### 9. Add the loading screen
 
@@ -227,13 +253,39 @@ PhotonNetwork.CreateRoom(roomName, options);
 
 Then add the **RoomGuard** component to an object in every multiplayer scene. It sends rejected players back to the loading screen and hides others whose checks stopped.
 
+- **Move Rooms** takes honest players to a new hidden room when someone's checks stop. The new room keeps the custom properties and player limit, but objects are created again as in any new room. If your code joins a room in `OnConnectedToMaster`, skip that while `RoomMove.Active` is true. If your code loads a menu in `OnLeftRoom`, skip that too.
+- **Leave Unsafe** leaves any room without published user IDs, because nobody can be checked there. If every room kicks you out, you forgot `PublishUserId`.
+
 Finally, open your networked player prefab and add the **MotionGuard** component to the object with its `PhotonView`:
 
 1. Set **Tracked** to the player's head or body.
 2. Set **Max Speed** a little above the fastest legal movement in your game, in metres per second. Include falling, vehicles and launch pads.
-3. Leave the other values alone. A player is reported after 5 seconds over the limit within 30 seconds, so one respawn or teleport is ignored.
+3. Add your spawn and teleport points to **Respawns**. Landing within 3 metres of one is never counted as a teleport. Three other jumps in two minutes are reported.
+4. For long arms, fill in **Head**, **Left Hand** and **Right Hand**, and set **Max Reach** a little above your longest legal arm length, in metres.
+5. For flying, set **Ground** to the layers players can stand on or climb. For noclip, set **Walls** to solid layers. Leave them empty if your game has flying or lets hands and heads pass through walls.
 
 Reports show up in the Railway logs as `player_report`. Nobody is removed automatically yet. You turn that on in [Before you release](#before-you-release).
+
+Last, add **RpcGuard** next to `RoomGuard` and check your RPCs. In PUN a modified game can send any RPC to any object, so every RPC that matters needs a line like these:
+
+```csharp
+[PunRPC]
+void SetColor(int color, PhotonMessageInfo info)
+{
+    if (!RpcGuard.Owns(info, photonView)) return;
+    ApplyColor(color);
+}
+
+[PunRPC]
+void Tag(PhotonMessageInfo info)
+{
+    if (!RpcGuard.Rate(info, "tag", 2)) return;
+    if (!RpcGuard.Near(info, transform.position, 3)) return;
+    BecomeTagged();
+}
+```
+
+`Owns` checks that the sender owns the object, `Near` checks how far away the sender is, and `Rate` limits calls per second. Never decide something only because the sender is the master client, since a modified game can become master. Players who keep failing are reported. The component itself reports players who send more than **Max Events** a second.
 
 ### 11. Test on a headset
 
@@ -254,6 +306,8 @@ Play for at least 15 minutes on every headset model you support, then search the
 | `await PhotonLogin.Connect()` | Gets a new ticket and connects PUN |
 | `Guard.Report(playerId, "fly")` | Reports a player your own code caught cheating |
 | `await Guard.Claim("daily")` | Asks the server for a reward |
+| `RpcGuard.Owns`, `Near`, `Rate` | Refuse bad RPCs, see step 10 |
+| `RoomMove.Active` | True while players are moving to a new room |
 | `Guard.Kicked += reason => { }` | Runs when a check fails during play. `RoomGuard` already handles this. |
 
 PlayFab calls such as `PlayFabClientAPI.GetUserInventory` work as normal after the loading screen.
@@ -321,6 +375,14 @@ Ban forever, including the headset:
 npm run ban -- PLAYER_ID --reason "Speed hacks" --device
 ```
 
+Add `--later` to queue a ban instead. Cheaters then can't tell which cheat got them caught. Ban everyone in the queue with:
+
+```bash
+npm run ban -- --wave
+```
+
+You can do the same in a browser at `https://YOUR-DOMAIN/admin`. Enter your `ADMIN_KEY` to see players with failed checks or reports in the last 30 days, highest score first. The score only sorts the list and never bans anyone. Names starting with `meta-` never got past the first check, so they have no account to ban.
+
 Undo a ban:
 
 ```bash
@@ -338,7 +400,7 @@ Failed checks never ban anyone automatically. The player is only refused, so a f
 1. Open **Distribution > Release Channels** in the Meta dashboard. Upload the build to a test channel, such as ALPHA, with Meta Quest Developer Hub, and invite yourself.
 2. In Railway, set `ALLOW_SIDELOAD` to `false`.
 3. Set `SCAN_MODE` to `block`, once your own headsets show no `suspicious` lines.
-4. Set `REPORTS_TO_KICK` to `3` if you want players suspended for 30 minutes after three different headsets report them. Watch the `player_report` lines first to be sure your speed limit is fair. A group of friends could abuse this, so use a higher number in big rooms.
+4. Set `REPORTS_TO_KICK` to `3` if you want players and their headsets suspended for 30 minutes after three different headsets in the same room report them. This needs the webhooks from step 8. Watch the `player_report` lines first to be sure your speed limit is fair. A group of friends could abuse this, so use a higher number in big rooms.
 5. Delete `DEV_KEY` from Railway. Editor login stops working, which is the point.
 6. Uninstall your sideloaded copy, install the game from the channel and check that it opens.
 7. Install the APK by hand and check that it is now refused.
@@ -371,7 +433,12 @@ Players see a short message. The real reason is in the Railway logs, on a line w
 | Photon says `Login required` | The ticket was already used or is over 60 seconds old. Call `PhotonLogin.Connect()` for every new connection. |
 | `Editor login refused` | `DEV_KEY` in **Deloadify > Setup** doesn't match Railway. |
 | `Could not verify your Meta account` | Check the App ID in Unity, and that the account owns the app or is invited to its channel. |
-| `set PublishUserId = true` | Add it to the `RoomOptions` where the room is created. |
+| `Set PublishUserId = true` | Add it to the `RoomOptions` where the room is created. |
+| `webhook X-Key does not match` | Fix `CustomHttpHeaders` in the Photon webhook. |
+| `player_report` with `"counted":false` | The reporter's room is unknown. Check the webhooks in step 8. |
+| `request is not signed by this headset` | The build and server are from different versions, or someone copied a JWT. |
+| `Cannot write to` | Add `RAILWAY_RUN_UID` = `0`, or check the volume's mount path. |
+| `PlayFab ... NotAuthorizedByTitle` in the game | The API is locked. Add it to `server/playfab-allow.json` and run the lockdown again. |
 | `reward_unpaid` | PlayFab didn't confirm the payment. Check the player's balance before paying by hand. |
 | Everyone gets `busy` | More than 60 requests a minute came from one address. |
 
@@ -403,6 +470,7 @@ Meta allows 100 attestations an hour and 200 a day per headset. Normal play uses
 | `ALLOW_SIDELOAD` | No | `true` accepts builds you install by hand |
 | `SCAN_MODE` | No | `watch` only logs scan problems. `block`, the default, refuses them. |
 | `REPORTS_TO_KICK` | No | Different headsets needed to suspend a player. Empty or `0` never suspends. |
+| `DATA_DIR` | No | Folder for saved history. Railway volumes are found by themselves. |
 | `MIN_VERSION` | No | Refuses older game versions, for example `1.4.0` |
 
 ### Project layout
@@ -411,6 +479,7 @@ Meta allows 100 attestations an hour and 200 a day per headset. Normal play uses
 Dockerfile          Railway build
 server/src          Login, attestation, JWT, Photon and PlayFab
 server/scripts      Setup, PlayFab lockdown and bans
+server/playfab-allow.json  PlayFab calls the game may make
 server/test         Server tests
 Unity/Deloadify     Drag this into Assets
 tests               Scanner test for Linux

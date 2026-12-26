@@ -1,0 +1,16 @@
+[
+  "GetAccountInfo",
+  "GetCatalogItems",
+  "GetLeaderboard",
+  "GetLeaderboardAroundPlayer",
+  "GetPlayerCombinedInfo",
+  "GetPlayerProfile",
+  "GetPlayerStatistics",
+  "GetStoreItems",
+  "GetTime",
+  "GetTitleData",
+  "GetTitleNews",
+  "GetUserData",
+  "GetUserInventory",
+  "GetUserReadOnlyData"
+]

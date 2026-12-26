@@ -37,6 +37,7 @@ namespace Deloadify
             public string nonce;
             public string report;
             public string attestation;
+            public string key;
             public string userId;
             public string proof;
         }
@@ -80,6 +81,13 @@ namespace Deloadify
         [Serializable]
         class Players
         {
+            public string[] ids;
+        }
+
+        [Serializable]
+        class Move
+        {
+            public string room;
             public string[] ids;
         }
 
@@ -137,6 +145,11 @@ namespace Deloadify
         public static async Task<string[]> GetDead(string[] ids)
         {
             return (await Call<DeadPlayers>("/v1/players", new Players { ids = ids })).dead;
+        }
+
+        public static async Task<string> GetMove(string room, string[] ids)
+        {
+            return (await Call<Move>("/v1/move", new Move { room = room, ids = ids })).room;
         }
 
         public static async void Report(string playerId, string kind)
@@ -225,21 +238,23 @@ namespace Deloadify
             var challenge = await Api.Post<Challenge>("/v1/challenge", null);
             var scan = await Task.Run(() => Scanner.Scan(challenge.drill, true));
             var report = JsonUtility.ToJson(scan);
-            var attestation = await Quest.Attest(Bind(challenge.nonce, report));
+            var key = await HeadsetKey.Get();
+            var attestation = await Quest.Attest(Bind(challenge.nonce, report, key));
             return new Proof
             {
                 nonce = challenge.nonce,
                 report = report,
                 attestation = attestation,
+                key = key,
                 userId = userId,
             };
         }
 
-        static string Bind(string nonce, string report)
+        static string Bind(string nonce, string report, string key)
         {
             using (var sha = SHA384.Create())
             {
-                var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(nonce + "." + userId + "." + report));
+                var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(string.Join(".", nonce, userId, report, key)));
                 return Convert.ToBase64String(hash).Replace('+', '-').Replace('/', '_');
             }
         }

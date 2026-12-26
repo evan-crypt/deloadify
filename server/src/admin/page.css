@@ -1,0 +1,11 @@
+:root { color-scheme: light dark; }
+body { font: 16px/1.5 system-ui, sans-serif; margin: 0; }
+main { max-width: 60rem; margin: auto; padding: 1.5rem; }
+form { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+input, button { font: inherit; padding: 0.4rem 0.7rem; }
+input { flex: 1 1 16rem; }
+article { border-top: 1px solid #8886; padding: 1rem 0; }
+h2 { font-size: 1.1rem; margin: 0; overflow-wrap: anywhere; }
+ul { padding-left: 1.2rem; overflow-wrap: anywhere; }
+.actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.danger { background: #b3261e; border: 0; border-radius: 4px; color: #fff; }

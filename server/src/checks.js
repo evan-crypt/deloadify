@@ -3,8 +3,8 @@ import { Refused, reject } from './errors.js';
 
 const maxAge = 300;
 
-export function bind(nonce, userId, report) {
-  return createHash('sha384').update(`${nonce}.${userId}.${report}`).digest('base64url');
+export function bind(nonce, userId, report, key) {
+  return createHash('sha384').update(`${nonce}.${userId}.${report}.${key}`).digest('base64url');
 }
 
 function isOlder(version, minimum) {

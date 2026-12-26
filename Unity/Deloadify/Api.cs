@@ -35,15 +35,23 @@ namespace Deloadify
             if (!url.StartsWith("https://") && !(Application.isEditor && url.StartsWith("http://")))
                 throw new ApiException(0, "no_server");
 
+            var json = body == null ? "{}" : JsonUtility.ToJson(body);
+            var call = Guid.NewGuid().ToString("N");
+            var sign = token == null ? null : await HeadsetKey.Sign(path + "\n" + call + "\n" + token + "\n" + json);
+
             using (var request = new UnityWebRequest(url + path, UnityWebRequest.kHttpVerbPOST))
             {
-                var json = body == null ? "{}" : JsonUtility.ToJson(body);
                 request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(json));
                 request.downloadHandler = new DownloadHandlerBuffer();
                 request.timeout = 30;
                 request.redirectLimit = 0;
                 request.SetRequestHeader("Content-Type", "application/json");
-                if (token != null) request.SetRequestHeader("Authorization", "Bearer " + token);
+                if (token != null)
+                {
+                    request.SetRequestHeader("Authorization", "Bearer " + token);
+                    request.SetRequestHeader("X-Call", call);
+                    if (!string.IsNullOrEmpty(sign)) request.SetRequestHeader("X-Sign", sign);
+                }
                 if (devKey != null) request.SetRequestHeader("X-Dev-Key", devKey);
 
                 var done = new TaskCompletionSource<bool>();

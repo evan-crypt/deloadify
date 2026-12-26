@@ -2,7 +2,10 @@ import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { bind, checkClaims, readReport } from './checks.js';
 import { Devices } from './devices.js';
 import { Refused, badRequest, expired, reject } from './errors.js';
+import { History } from './history.js';
 import { sign, verify } from './jwt.js';
+import { checkSign, readKey } from './keys.js';
+import { Rooms } from './rooms.js';
 import { ExpiringMap, Locks } from './store.js';
 
 const minute = 60_000;
@@ -17,6 +20,9 @@ const maxAccounts = 5;
 const reportLife = 10 * minute;
 const suspendLife = 30 * minute;
 const maxNonces = 100_000;
+const moveLife = 10 * minute;
+const day = 24 * 60 * minute;
+const queueLife = 90 * day;
 
 function need(value, name, max) {
   if (typeof value !== 'string' || !value || value.length > max) {
@@ -26,17 +32,23 @@ function need(value, name, max) {
 }
 
 export class Service {
-  constructor({ config, meta, playfab, rewards, clock = Date.now, log = () => {} }) {
-    Object.assign(this, { config, meta, playfab, rewards, clock, log });
+  constructor({ config, meta, playfab, rewards, history, clock = Date.now, log = () => {} }) {
+    history ??= new History('', clock);
+    Object.assign(this, { config, meta, playfab, rewards, history, clock, log });
     this.started = clock();
     this.nonces = new ExpiringMap(clock);
-    this.sessions = new ExpiringMap(clock);
-    this.players = new ExpiringMap(clock);
-    this.used = new ExpiringMap(clock);
-    this.strikes = new ExpiringMap(clock);
-    this.accounts = new ExpiringMap(clock);
-    this.reports = new ExpiringMap(clock);
-    this.suspended = new ExpiringMap(clock);
+    this.sessions = history.map('sessions');
+    this.players = history.map('players');
+    this.used = history.map('used');
+    this.strikes = history.map('strikes');
+    this.accounts = history.map('accounts');
+    this.reports = history.map('reports');
+    this.suspended = history.map('suspended');
+    this.calls = new ExpiringMap(clock);
+    this.ids = history.map('ids');
+    this.queue = history.map('queue');
+    this.moves = history.map('moves');
+    this.rooms = new Rooms(history.map('places'), (id) => this.isDead(id));
     this.locks = new Locks();
     this.devices = new Devices(playfab, this.locks, clock);
   }
@@ -45,6 +57,8 @@ export class Service {
     for (const value of Object.values(this)) {
       if (value instanceof ExpiringMap) value.sweep();
     }
+    this.rooms.places.sweep();
+    this.history.prune();
   }
 
   challenge() {
@@ -55,23 +69,39 @@ export class Service {
     return { nonce, drill };
   }
 
+  #note(kind, userId, reason) {
+    this.history.add(kind, this.ids.get(userId) ?? `meta-${userId}`, reason);
+  }
+
+  async #checkHeadset(attestation, hash, userId) {
+    const { claims, error } = await this.meta.readToken(attestation);
+    try {
+      if (error) throw reject(`attestation: ${error}`);
+      return checkClaims(claims, hash, this.config, this.clock());
+    } catch (problem) {
+      if (problem.code === 'rejected') this.#note('headset', userId, problem.message);
+      throw problem;
+    }
+  }
+
   async #inspect(body, userId) {
     const nonce = need(body.nonce, 'nonce', 64);
     const report = need(body.report, 'report', 8192);
     const attestation = need(body.attestation, 'attestation', 32768);
+    const key = readKey(need(body.key, 'key', 256));
     const drill = this.nonces.take(nonce);
     if (!drill) throw expired('nonce is unknown or already used');
 
-    const { claims, error } = await this.meta.readToken(attestation);
-    if (error) throw reject(`attestation: ${error}`);
-    const deviceId = checkClaims(claims, bind(nonce, userId, report), this.config, this.clock());
+    const hash = bind(nonce, userId, report, key);
+    const deviceId = await this.#checkHeadset(attestation, hash, userId);
     if (await this.devices.isBanned(deviceId)) throw new Refused(403, 'banned', 'headset ban');
     this.#judge(readReport(report, drill), deviceId, userId);
     this.#countAccount(deviceId, userId);
-    return deviceId;
+    return { deviceId, key };
   }
 
   #judge(problems, deviceId, userId) {
+    if (problems.length) this.#note('scan', userId, problems.join('; '));
     if (this.config.watchOnly) {
       if (problems.length) {
         this.log({ event: 'suspicious', userId, reason: problems.join('; ') });
@@ -87,12 +117,12 @@ export class Service {
   }
 
   #countAccount(deviceId, userId) {
-    const users = this.accounts.get(deviceId) ?? new Set();
-    if (!users.has(userId) && users.size >= maxAccounts) {
-      throw reject('too many accounts on one headset');
+    const users = this.accounts.get(deviceId) ?? [];
+    if (!users.includes(userId)) {
+      if (users.length >= maxAccounts) throw reject('too many accounts on one headset');
+      users.push(userId);
     }
-    users.add(userId);
-    this.accounts.set(deviceId, users, 24 * 60 * minute);
+    this.accounts.set(deviceId, users, day);
   }
 
   #open(session, life) {
@@ -122,13 +152,14 @@ export class Service {
     const proof = need(body.proof, 'proof', 512);
     if (!/^[1-9]\d*$/.test(userId)) throw badRequest('userId is not a Meta user ID');
 
-    const deviceId = await this.#inspect(body, userId);
     if (!(await this.meta.checkUser(userId, proof))) throw reject('Meta user proof is invalid');
+    const { deviceId, key } = await this.#inspect(body, userId);
 
     const account = await this.playfab.login(`meta-${userId}`);
-    if (this.suspended.get(account.id)) throw new Refused(403, 'suspended');
+    this.ids.set(userId, account.id, queueLife);
+    if (this.suspended.get(account.id) || this.suspended.get(deviceId)) throw new Refused(403, 'suspended');
     await this.playfab.write(account.id, { dl_device: deviceId });
-    const session = { id: randomUUID(), playerId: account.id, userId, deviceId };
+    const session = { id: randomUUID(), playerId: account.id, userId, deviceId, key };
     return { ...this.#open(session, sessionLife), playfab: account };
   }
 
@@ -140,25 +171,36 @@ export class Service {
     return { ...this.#open(session, devLife), playfab: account };
   }
 
-  auth(token) {
+  auth(token, call) {
     const claims = verify(token, 'game', this.config.jwtSecret, this.clock());
     const session = claims && this.sessions.get(claims.sid);
     if (!session) throw expired('no active session');
+    if (!session.dev) this.#checkCall(session, token, call);
     return session;
+  }
+
+  #checkCall(session, token, { path, id, sign: signature, text }) {
+    const valid = /^[\w-]{16,64}$/.test(id ?? '');
+    if (!valid || !checkSign(session.key, [path, id, token, text].join('\n'), signature)) {
+      throw expired('request is not signed by this headset');
+    }
+    const used = `${session.id}.${id}`;
+    if (this.calls.get(used)) throw expired('request was already used');
+    this.calls.set(used, true, sessionLife);
   }
 
   async beat(session, body) {
     if (session.dev) return this.#open(session, devLife);
-    let deviceId;
+    let proof;
     try {
-      deviceId = await this.#inspect(body, session.userId);
+      proof = await this.#inspect(body, session.userId);
     } catch (error) {
       if (error.status === 403) this.#close(session.playerId);
       throw error;
     }
-    if (deviceId !== session.deviceId) {
+    if (proof.deviceId !== session.deviceId || proof.key !== session.key) {
       this.#close(session.playerId);
-      throw expired('device changed');
+      throw expired('headset or key changed');
     }
     if (!this.sessions.get(session.id)) throw expired('session closed');
     return this.#open(session, sessionLife);
@@ -177,11 +219,27 @@ export class Service {
     return claims.sub;
   }
 
+  isDead(id) {
+    return this.clock() - this.started >= sessionLife && !this.players.get(id);
+  }
+
   dead(ids) {
     const valid = Array.isArray(ids) && ids.length <= 100 && ids.every((id) => typeof id === 'string');
     if (!valid) throw badRequest('ids must be a list of up to 100 player IDs');
-    if (this.clock() - this.started < sessionLife) return { dead: [] };
-    return { dead: ids.filter((id) => !this.players.get(id)) };
+    return { dead: ids.filter((id) => this.isDead(id)) };
+  }
+
+  move(session, body) {
+    const place = this.rooms.find(session.playerId);
+    const room = place ?? `named/${need(body.room, 'room', 256)}`;
+    if (!this.dead(body.ids).dead.length) return { room: '' };
+    let next = this.moves.get(room);
+    if (!next) {
+      next = randomUUID();
+      this.moves.set(room, next, moveLife);
+      this.log({ event: 'room_moved', room });
+    }
+    return { room: next };
   }
 
   report(session, body) {
@@ -190,21 +248,34 @@ export class Service {
     if (!/^[a-z]+$/.test(kind)) throw badRequest('kind must be lowercase letters');
     if (playerId === session.playerId || !this.players.get(playerId)) return { ok: true };
 
-    const reporters = this.reports.get(playerId) ?? new Set();
-    const reporter = session.deviceId ?? session.playerId;
-    if (reporters.has(reporter)) return { ok: true };
-    reporters.add(reporter);
-    this.reports.set(playerId, reporters, reportLife);
-    this.log({ event: 'player_report', playerId, kind, from: session.playerId, count: reporters.size });
+    const place = this.rooms.find(session.playerId);
+    const counted = Boolean(place) && place === this.rooms.find(playerId);
+    if (place && !counted) return { ok: true };
 
+    const key = counted ? playerId : `unproven.${playerId}`;
+    const reporters = this.reports.get(key) ?? [];
+    const reporter = session.deviceId ?? session.playerId;
+    if (reporters.includes(reporter)) return { ok: true };
+    reporters.push(reporter);
+    this.reports.set(key, reporters, reportLife);
+    const count = reporters.length;
+    this.log({ event: 'player_report', playerId, kind, from: session.playerId, count, counted });
+    if (!counted) return { ok: true };
+
+    this.history.add('report', playerId, `${kind} from ${session.playerId}`);
     const limit = this.config.reportsToKick;
-    if (limit && reporters.size >= limit) {
-      this.log({ event: 'player_suspended', playerId });
-      this.suspended.set(playerId, true, suspendLife);
-      this.reports.delete(playerId);
-      this.#close(playerId);
-    }
+    if (limit && count >= limit) this.#suspend(playerId);
     return { ok: true };
+  }
+
+  #suspend(playerId) {
+    const session = this.sessions.get(this.players.get(playerId));
+    this.log({ event: 'player_suspended', playerId });
+    this.history.add('suspended', playerId, 'reported by roommates');
+    this.suspended.set(playerId, true, suspendLife);
+    if (session?.deviceId) this.suspended.set(session.deviceId, true, suspendLife);
+    this.reports.delete(playerId);
+    this.#close(playerId);
   }
 
   claim(session, id) {
@@ -236,9 +307,14 @@ export class Service {
     const reason = need(body.reason, 'reason', 140);
     const hours = body.hours ?? 0;
     if (!Number.isInteger(hours) || hours < 0) throw badRequest('hours must be 0 or more');
+    if (body.later) {
+      this.queue.set(playerId, { playerId, reason, hours, device: Boolean(body.device) }, queueLife);
+      return { queued: true };
+    }
 
     await this.playfab.ban(playerId, hours, reason);
     this.#close(playerId);
+    this.queue.delete(playerId);
     if (!body.device) return { banned: true };
 
     const deviceId = await this.playfab.read(playerId, 'dl_device');
@@ -252,14 +328,41 @@ export class Service {
     }
   }
 
+  async wave() {
+    const banned = [];
+    const failed = [];
+    for (const [playerId, ban] of this.queue.entries()) {
+      try {
+        await this.ban(ban);
+        banned.push(playerId);
+      } catch (error) {
+        this.log({ event: 'ban_failed', playerId, reason: error.message });
+        failed.push(playerId);
+      }
+    }
+    return { banned, failed };
+  }
+
+  review() {
+    const queued = new Set(this.queue.entries().map(([id]) => id));
+    const players = this.history.review().map((player) => ({
+      ...player,
+      online: Boolean(this.players.get(player.playerId)),
+      queued: queued.has(player.playerId),
+    }));
+    return { players, queued: queued.size };
+  }
+
   async unban(body) {
     const playerId = need(body.playerId, 'playerId', 32);
     await this.playfab.unban(playerId);
     this.suspended.delete(playerId);
+    this.queue.delete(playerId);
     const deviceId = await this.playfab.read(playerId, 'dl_device');
     if (deviceId) {
       await this.devices.unban(deviceId);
       this.strikes.delete(deviceId);
+      this.suspended.delete(deviceId);
     }
     if (body.banId) await this.meta.unbanDevice(need(body.banId, 'banId', 64));
     return { unbanned: true };

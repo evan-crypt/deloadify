@@ -4,9 +4,28 @@ using UnityEditor;
 using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
 using UnityEngine;
+#if UNITY_ANDROID
+using System.IO;
+using UnityEditor.Android;
+#endif
 
 namespace Deloadify
 {
+#if UNITY_ANDROID
+    public class KeepKey : IPostGenerateGradleAndroidProject
+    {
+        public int callbackOrder => 0;
+
+        public void OnPostGenerateGradleAndroidProject(string path)
+        {
+            const string rule = "-keep class com.deloadify.** { *; }";
+            var file = Path.Combine(path, "proguard-unity.txt");
+            if (!File.Exists(file) || !File.ReadAllText(file).Contains(rule))
+                File.AppendAllText(file, "\n" + rule + "\n");
+        }
+    }
+#endif
+
     public class BuildCheck : IPreprocessBuildWithReport
     {
         public int callbackOrder => 0;
@@ -58,6 +77,9 @@ namespace Deloadify
         {
             if (report.summary.platform != BuildTarget.Android) return;
             if (!FixPlugin()) throw new BuildFailedException("Deloadify: Plugins/Android/deloadify.c is missing.");
+            var hasKey = PluginImporter.GetAllImporters()
+                .Any(item => item.assetPath.EndsWith("/Plugins/Android/HeadsetKey.java"));
+            if (!hasKey) throw new BuildFailedException("Deloadify: Plugins/Android/HeadsetKey.java is missing.");
             var problems = Find().ToArray();
             if (problems.Length == 0) return;
             var text = "Deloadify:\n- " + string.Join("\n- ", problems);

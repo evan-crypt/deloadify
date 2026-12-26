@@ -1,8 +1,9 @@
 import { parseArgs } from 'node:util';
 
 const usage = `Usage:
-  npm run ban -- PLAYER_ID --reason "Speed hacks" [--hours 24] [--device]
-  npm run ban -- PLAYER_ID --undo [--ban-id BAN_ID]`;
+  npm run ban -- PLAYER_ID --reason "Speed hacks" [--hours 24] [--device] [--later]
+  npm run ban -- PLAYER_ID --undo [--ban-id BAN_ID]
+  npm run ban -- --wave`;
 
 function fail(message) {
   console.error(message);
@@ -15,6 +16,8 @@ const { values, positionals } = parseArgs({
     reason: { type: 'string' },
     hours: { type: 'string', default: '0' },
     device: { type: 'boolean', default: false },
+    later: { type: 'boolean', default: false },
+    wave: { type: 'boolean', default: false },
     undo: { type: 'boolean', default: false },
     'ban-id': { type: 'string' },
   },
@@ -24,13 +27,20 @@ const { SERVER_URL: server, ADMIN_KEY: key } = process.env;
 if (!server || !key) fail('Add SERVER_URL and ADMIN_KEY to server/.env first.');
 
 const [playerId] = positionals;
-if (!playerId || (!values.undo && !values.reason)) fail(usage);
+if (!values.wave && (!playerId || (!values.undo && !values.reason))) fail(usage);
 
-const body = values.undo
-  ? { playerId, banId: values['ban-id'] }
-  : { playerId, reason: values.reason, hours: Number(values.hours), device: values.device };
+let path = 'ban';
+let body = {
+  playerId,
+  reason: values.reason,
+  hours: Number(values.hours),
+  device: values.device,
+  later: values.later,
+};
+if (values.undo) [path, body] = ['unban', { playerId, banId: values['ban-id'] }];
+if (values.wave) [path, body] = ['wave', {}];
 
-const response = await fetch(new URL(`/v1/admin/${values.undo ? 'unban' : 'ban'}`, server), {
+const response = await fetch(new URL(`/v1/admin/${path}`, server), {
   method: 'POST',
   headers: { 'content-type': 'application/json', 'x-admin-key': key },
   body: JSON.stringify(body),
